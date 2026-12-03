@@ -1,0 +1,97 @@
+//! The daemon's configuration file: who this machine is and which peers it trusts.
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct PeerConfig {
+    pub machine: String,
+    /// The peer's ed25519 public key, 64 hexadecimal digits.
+    pub public_key: String,
+}
+
+#[derive(Deserialize)]
+pub struct Config {
+    pub machine: String,
+    /// Path of a file holding this machine's ed25519 seed, 64 hexadecimal digits.
+    pub signing_key_file: String,
+    pub peers: Vec<PeerConfig>,
+    /// Milliseconds between daemon ticks.
+    pub tick_ms: u64,
+}
+
+fn hex32(text: &str) -> Result<[u8; 32], String> {
+    let text = text.trim();
+    if text.len() != 64 || !text.is_ascii() {
+        return Err("expected 64 hexadecimal digits".into());
+    }
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("not hexadecimal: {e}"))?;
+    }
+    Ok(bytes)
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("config: {e}"))
+    }
+
+    pub fn signing_key(&self, seed_file_contents: &str) -> Result<SigningKey, String> {
+        Ok(SigningKey::from_bytes(&hex32(seed_file_contents)?))
+    }
+
+    pub fn peer_keys(&self) -> Result<Vec<(String, VerifyingKey)>, String> {
+        self.peers
+            .iter()
+            .map(|p| {
+                let key = VerifyingKey::from_bytes(&hex32(&p.public_key)?)
+                    .map_err(|e| format!("peer {}: {e}", p.machine))?;
+                Ok((p.machine.clone(), key))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+
+    fn public_hex() -> String {
+        SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_config_yields_the_signing_key_and_the_pinned_peers() {
+        let text = format!(
+            r#"{{"machine":"A","signing_key_file":"/k","peers":[{{"machine":"B","public_key":"{}"}}],"tick_ms":1000}}"#,
+            public_hex()
+        );
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(
+            config.signing_key(SEED).unwrap().verifying_key(),
+            SigningKey::from_bytes(&[1; 32]).verifying_key()
+        );
+        assert_eq!(config.peer_keys().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn malformed_keys_and_missing_fields_are_errors_not_defaults() {
+        assert!(Config::parse(r#"{"machine":"A"}"#).is_err());
+        let config = Config::parse(
+            r#"{"machine":"A","signing_key_file":"/k","peers":[{"machine":"B","public_key":"zz"}],"tick_ms":1}"#,
+        )
+        .unwrap();
+        assert!(config.peer_keys().is_err());
+        assert!(config.signing_key("short").is_err());
+        assert!(config.signing_key(&"g".repeat(64)).is_err());
+    }
+}

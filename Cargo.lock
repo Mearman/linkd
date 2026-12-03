@@ -240,7 +240,12 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "link-core",
+ "link-host",
+ "link-linux",
+ "link-macos",
  "link-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -7,7 +7,16 @@ license.workspace = true
 [dependencies]
 ed25519-dalek = "3.0.0"
 link-core = { version = "0.1.0", path = "../link-core" }
+link-host = { version = "0.1.0", path = "../link-host" }
+link-linux = { version = "0.1.0", path = "../link-linux" }
+link-macos = { version = "0.1.0", path = "../link-macos" }
 link-proto = { version = "0.1.0", path = "../link-proto" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[[bin]]
+name = "linkd"
+path = "src/main.rs"
 
 [lints]
 workspace = true

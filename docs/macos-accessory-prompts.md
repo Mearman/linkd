@@ -11,3 +11,7 @@ No source found documents how a Mac reports a blocked accessory: no log message,
 ## What settles it
 
 A capture, taken on a Mac while an accessory is waiting for approval and again after approval, of `system_profiler SPUSBDataType -json`, `ioreg -p IOUSB -l -w0` and the unified log filtered to the USB subsystems. The difference between the two captures is the detector's input, and its fixtures.
+
+## The detector in the macOS backend
+
+The backend lists a Mac network function (Apple vendor id, product ids 0x1902, 0x1903, 0x1905) found anywhere in `system_profiler SPUSBDataType -json` as a blocked accessory when no hardware port with USB in its name exists. This is a hypothesis built from the documented shape of that output and the Mac network ids; its fixtures are synthetic, not captured from a blocked accessory, and a capture as described above is what confirms or corrects it.

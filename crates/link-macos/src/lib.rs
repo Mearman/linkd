@@ -50,6 +50,47 @@ fn ifconfig_address(text: &str) -> Option<Address> {
     })
 }
 
+/// USB product ids of the network functions a Mac presents on a USB-C cable (two NCM functions).
+const MAC_NCM_PRODUCTS: [&str; 3] = ["0x1902", "0x1903", "0x1905"];
+const APPLE_VENDOR: &str = "0x05ac";
+
+/// Names of Mac network functions that `system_profiler SPUSBDataType -json` lists, however deeply
+/// nested under hubs.
+///
+/// HYPOTHESIS, not verified against a blocked accessory: the JSON field names are those
+/// `system_profiler` uses for every USB device, and the product ids are the Mac NCM ids the
+/// Spark-side driver work found. Whether a device waiting for approval appears here at all is not
+/// documented; `docs/macos-accessory-prompts.md` says what capture would settle it.
+fn mac_usb_functions(profile: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+        if let Some(object) = value.as_object() {
+            let id = |key: &str| {
+                object
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_lowercase)
+            };
+            let vendor = id("vendor_id").unwrap_or_default();
+            let product = id("product_id").unwrap_or_default();
+            if vendor.contains(APPLE_VENDOR) && MAC_NCM_PRODUCTS.contains(&product.as_str()) {
+                found.push(
+                    object
+                        .get("_name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("Mac USB network function")
+                        .to_owned(),
+                );
+            }
+            object.values().for_each(|v| walk(v, found));
+        } else if let Some(array) = value.as_array() {
+            array.iter().for_each(|v| walk(v, found));
+        }
+    }
+    let mut found = Vec::new();
+    walk(profile, &mut found);
+    found
+}
+
 /// Host routes linkd owns on macOS, read from `netstat -rn -f inet`: a route to a single IPv4
 /// address through a link-local gateway. macOS routes carry no owner tag, and linkd only ever
 /// installs routes of this shape, so this shape is what marks a route as its own.
@@ -140,6 +181,20 @@ impl<S: System> Backend for MacBackend<S> {
             "-json",
         ])?)
         .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
+        // A Mac network function that the USB bus lists but that has produced no hardware port is
+        // attached yet unusable, which is what an accessory waiting for approval looks like.
+        let usb =
+            serde_json::from_str(&self.run(&["system_profiler", "SPUSBDataType", "-json"])?)
+                .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
+        let usb_ports = ports
+            .lines()
+            .filter(|l| l.starts_with("Hardware Port: ") && l.contains("USB"))
+            .count();
+        let blocked_accessories = if usb_ports == 0 {
+            mac_usb_functions(&usb)
+        } else {
+            Vec::new()
+        };
         let manual = info.starts_with("Manual Configuration");
         let forwarding = self
             .run(&["sysctl", "-n", "net.inet.ip.forwarding"])?
@@ -147,6 +202,7 @@ impl<S: System> Backend for MacBackend<S> {
             == "1";
         let routes = owned_routes(&self.run(&["netstat", "-rn", "-f", "inet"])?);
         Ok(Inventory {
+            blocked_accessories,
             forwarding,
             routes,
             interfaces: vec![Interface {
@@ -167,7 +223,6 @@ impl<S: System> Backend for MacBackend<S> {
                 manager_owned: false,
                 name: bridge,
             }],
-            ..Inventory::default()
         })
     }
 
@@ -291,7 +346,13 @@ mod tests {
     /// Real `netstat` rows from a Mac, plus one linkd-style host route through a link-local gateway.
     const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            10.0.0.1           UGScg                 en8       \n10/16              link#27            UCS                   en8      !\n10.0.0.1/32        link#27            UCS                   en8      !\n169.254.9.3        169.254.1.1        UGHS              bridge0       \n";
 
+    /// SYNTHETIC: shaped like `system_profiler SPUSBDataType -json` output, with a Mac network
+    /// function under a hub. Not captured from a real blocked accessory.
+    const USB_WITH_MAC: &str = r#"{"SPUSBDataType":[{"_name":"USB31Bus","_items":[{"_name":"USB3.1 Hub","vendor_id":"0x05e3","product_id":"0x0626","_items":[{"_name":"Mac","vendor_id":"apple_vendor_id 0x05ac","product_id":"0x1905"}]}]}]}"#;
+    const USB_EMPTY: &str = r#"{"SPUSBDataType":[]}"#;
+
     struct Fake {
+        usb: String,
         ifconfig: String,
         getinfo: String,
         ran: Vec<String>,
@@ -300,6 +361,7 @@ mod tests {
     impl Fake {
         fn manual() -> Self {
             Fake {
+                usb: USB_EMPTY.into(),
                 ifconfig: IFCONFIG_MANUAL.into(),
                 getinfo: GETINFO_MANUAL.into(),
                 ran: Vec::new(),
@@ -322,6 +384,7 @@ mod tests {
                 ["ifconfig", "bridge0"] => Ok(self.ifconfig.clone()),
                 ["networksetup", "-getinfo", "Thunderbolt Bridge"] => Ok(self.getinfo.clone()),
                 ["system_profiler", "SPThunderboltDataType", "-json"] => Ok(PROFILE.into()),
+                ["system_profiler", "SPUSBDataType", "-json"] => Ok(self.usb.clone()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
                 other => {
@@ -426,5 +489,58 @@ mod tests {
         assert!(ran.contains(&"route -n delete -host 169.254.9.3".to_owned()));
         assert!(ran.contains(&"route -n add -host 169.254.9.4 169.254.1.1".to_owned()));
         assert!(ran.contains(&"sysctl -w net.inet.ip.forwarding=1".to_owned()));
+    }
+
+    #[test]
+    fn a_mac_function_on_the_usb_bus_with_no_usb_port_is_reported_blocked() {
+        let mut fake = Fake::manual();
+        fake.usb = USB_WITH_MAC.into();
+        let inv = MacBackend::new(fake).inventory().unwrap();
+        assert_eq!(inv.blocked_accessories, vec!["Mac".to_owned()]);
+    }
+
+    #[test]
+    fn no_usb_device_or_an_unrelated_one_reports_nothing() {
+        assert!(
+            MacBackend::new(Fake::manual())
+                .inventory()
+                .unwrap()
+                .blocked_accessories
+                .is_empty()
+        );
+        let mut fake = Fake::manual();
+        fake.usb = r#"{"SPUSBDataType":[{"_name":"Keyboard","vendor_id":"0x05ac","product_id":"0x024f"}]}"#.into();
+        assert!(
+            MacBackend::new(fake)
+                .inventory()
+                .unwrap()
+                .blocked_accessories
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_usb_hardware_port_means_the_function_is_usable_not_blocked() {
+        struct WithUsbPort(Fake);
+        impl System for WithUsbPort {
+            fn read(&self, p: &str) -> Option<String> {
+                self.0.read(p)
+            }
+            fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+                self.0.write(p, c)
+            }
+            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+                if argv == ["networksetup", "-listallhardwareports"] {
+                    return Ok(format!(
+                        "Hardware Port: USB 10/100/1000 LAN\nDevice: en9\n\n{PORTS}"
+                    ));
+                }
+                self.0.run(argv)
+            }
+        }
+        let mut fake = Fake::manual();
+        fake.usb = USB_WITH_MAC.into();
+        let inv = MacBackend::new(WithUsbPort(fake)).inventory().unwrap();
+        assert!(inv.blocked_accessories.is_empty());
     }
 }

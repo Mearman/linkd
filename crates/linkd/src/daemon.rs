@@ -72,7 +72,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use link_core::reconcile::Undo;
@@ -80,13 +80,13 @@ mod tests {
     use link_proto::{Hello, Message, seal};
     use std::net::Ipv4Addr;
 
-    fn key(seed: u8) -> SigningKey {
+    pub(crate) fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    struct Host {
-        inventory: Inventory,
-        applied: Vec<Action>,
+    pub(crate) struct Host {
+        pub(crate) inventory: Inventory,
+        pub(crate) applied: Vec<Action>,
     }
 
     impl Backend for Host {
@@ -108,7 +108,7 @@ mod tests {
         }
     }
 
-    struct Script(Vec<Sample>);
+    pub(crate) struct Script(pub(crate) Vec<Sample>);
 
     impl Prober for Script {
         fn probe(&mut self, _: &str, _: &str) -> Sample {
@@ -120,7 +120,7 @@ mod tests {
         }
     }
 
-    fn host() -> Host {
+    pub(crate) fn host(address: Ipv4Addr) -> Host {
         Host {
             inventory: Inventory {
                 interfaces: vec![Interface {
@@ -129,7 +129,7 @@ mod tests {
                     carrier: true,
                     address: Some((
                         Address {
-                            ip: Ipv4Addr::new(169, 254, 1, 1),
+                            ip: address,
                             prefix: 16,
                         },
                         AddressSource::Automatic,
@@ -153,7 +153,7 @@ mod tests {
                 ("C".to_owned(), key(3).verifying_key()),
             ],
         );
-        Daemon::new(node, host(), Script(samples))
+        Daemon::new(node, host(Ipv4Addr::new(169, 254, 1, 1)), Script(samples))
     }
 
     fn hello_from_b(seq: u64) -> Vec<u8> {

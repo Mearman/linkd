@@ -36,6 +36,40 @@ pub struct Routing {
     pub forwarders: BTreeSet<String>,
 }
 
+/// A shared layer-2 segment whose members all reach each other directly, for example two Macs
+/// cabled to a third that bridges its Thunderbolt ports. Machines that only relay frames at layer 2
+/// (and may not run linkd) are not members: only the machines that take part are listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub name: String,
+    pub members: Vec<String>,
+    pub up: bool,
+    pub cost: u32,
+}
+
+/// Expands each segment into one direct link per member pair, so routing treats members of a
+/// bridged segment as adjacent and never needs a layer-3 relay between them.
+pub fn expand_segments(segments: &[Segment]) -> Vec<DirectLink> {
+    let mut links = Vec::new();
+    for segment in segments {
+        let mut members = segment.members.clone();
+        members.sort();
+        members.dedup();
+        for (i, a) in members.iter().enumerate() {
+            for b in &members[i + 1..] {
+                links.push(DirectLink {
+                    name: format!("{}:{a}:{b}", segment.name),
+                    a: a.clone(),
+                    b: b.clone(),
+                    up: segment.up,
+                    cost: segment.cost,
+                });
+            }
+        }
+    }
+    links
+}
+
 /// Parallel links between one pair of machines that should carry traffic together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
@@ -321,5 +355,33 @@ mod tests {
             named("lan-bc", "B", "C", 50, true),
         ]);
         assert_eq!(find(&r, "A", "C").unwrap().path, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_bridging_relay_without_linkd_makes_its_neighbours_adjacent() {
+        let segment = Segment {
+            name: "bridge".into(),
+            members: vec!["C".into(), "A".into()],
+            up: true,
+            cost: 2,
+        };
+        let links = expand_segments(&[segment]);
+        assert_eq!(links.len(), 1);
+        assert_eq!((links[0].a.as_str(), links[0].b.as_str()), ("A", "C"));
+        assert_eq!(routes(&links), Routing::default());
+    }
+
+    #[test]
+    fn a_segment_joins_a_routed_chain() {
+        let mut links = expand_segments(&[Segment {
+            name: "bridge".into(),
+            members: vec!["A".into(), "B".into(), "C".into()],
+            up: true,
+            cost: 1,
+        }]);
+        links.push(named("tb", "C", "D", 1, true));
+        let r = routes(&links);
+        assert_eq!(find(&r, "A", "D").unwrap().path, ["A", "C", "D"]);
+        assert_eq!(r.forwarders, BTreeSet::from(["C".to_string()]));
     }
 }

@@ -6,7 +6,7 @@
 
 use link_core::reconcile::{Backend, BackendError, Undo};
 use link_core::system::System;
-use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium};
+use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
@@ -44,6 +44,27 @@ fn ifconfig_address(text: &str) -> Option<Address> {
         ip,
         prefix: u8::try_from(mask.count_ones()).expect("at most 32 bits"),
     })
+}
+
+/// Host routes linkd owns on macOS, read from `netstat -rn -f inet`: a route to a single IPv4
+/// address through a link-local gateway. macOS routes carry no owner tag, and linkd only ever
+/// installs routes of this shape, so this shape is what marks a route as its own.
+fn owned_routes(netstat: &str) -> Vec<RouteEntry> {
+    netstat
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let destination: Ipv4Addr = cols.next()?.trim_end_matches("/32").parse().ok()?;
+            let via: Ipv4Addr = cols.next()?.parse().ok()?;
+            let flags = cols.next()?;
+            let interface = cols.next()?;
+            (via.is_link_local() && flags.contains('H')).then(|| RouteEntry {
+                destination,
+                via,
+                interface: interface.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// The speed in Mbit/s of the fastest connected Thunderbolt receptacle, from `"40 Gb/s"` text.
@@ -111,7 +132,14 @@ impl<S: System> Backend for MacBackend<S> {
         ])?)
         .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
         let manual = info.starts_with("Manual Configuration");
+        let forwarding = self
+            .run(&["sysctl", "-n", "net.inet.ip.forwarding"])?
+            .trim()
+            == "1";
+        let routes = owned_routes(&self.run(&["netstat", "-rn", "-f", "inet"])?);
         Ok(Inventory {
+            forwarding,
+            routes,
             interfaces: vec![Interface {
                 carrier: ifconfig.lines().any(|l| l.trim() == "status: active"),
                 address: ifconfig_address(&ifconfig).map(|a| {
@@ -157,6 +185,41 @@ impl<S: System> Backend for MacBackend<S> {
                 self.run(&["networksetup", "-setdhcp", BRIDGE_PORT])?;
                 Ok(undo)
             }
+            Action::SetForwarding { enabled } => {
+                let prior = self.run(&["sysctl", "-n", "net.inet.ip.forwarding"])?;
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!("sysctl -w net.inet.ip.forwarding={}", prior.trim()),
+                };
+                let value = if *enabled { "1" } else { "0" };
+                self.run(&["sysctl", "-w", &format!("net.inet.ip.forwarding={value}")])?;
+                Ok(undo)
+            }
+            Action::AddRoute(route) => {
+                let destination = route.destination.to_string();
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!("route -n delete -host {destination}"),
+                };
+                self.run(&[
+                    "route",
+                    "-n",
+                    "add",
+                    "-host",
+                    &destination,
+                    &route.via.to_string(),
+                ])?;
+                Ok(undo)
+            }
+            Action::RemoveRoute(route) => {
+                let destination = route.destination.to_string();
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!("route -n add -host {destination} {}", route.via),
+                };
+                self.run(&["route", "-n", "delete", "-host", &destination])?;
+                Ok(undo)
+            }
             Action::MarkUnmanaged { interface } => Err(BackendError(format!(
                 "macOS has no network manager to leave {interface} alone"
             ))),
@@ -178,6 +241,9 @@ mod tests {
     const PROFILE: &str = r#"{"SPThunderboltDataType":[
       {"_name":"thunderboltusb4_bus_2","receptacle_1_tag":{"current_speed_key":"Up to 40 Gb/s","receptacle_status_key":"receptacle_no_devices_connected"}},
       {"_name":"thunderboltusb4_bus_1","receptacle_1_tag":{"current_speed_key":"40 Gb/s","receptacle_status_key":"receptacle_connected"}}]}"#;
+
+    /// Real `netstat` rows from a Mac, plus one linkd-style host route through a link-local gateway.
+    const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            10.0.0.1           UGScg                 en8       \n10/16              link#27            UCS                   en8      !\n10.0.0.1/32        link#27            UCS                   en8      !\n169.254.9.3        169.254.1.1        UGHS              bridge0       \n";
 
     struct Fake {
         ifconfig: String,
@@ -209,6 +275,8 @@ mod tests {
                 ["ifconfig", "bridge0"] => Ok(self.ifconfig.clone()),
                 ["networksetup", "-getinfo", "Thunderbolt Bridge"] => Ok(self.getinfo.clone()),
                 ["system_profiler", "SPThunderboltDataType", "-json"] => Ok(PROFILE.into()),
+                ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
+                ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
                 other => {
                     self.ran.push(other.join(" "));
                     Ok(String::new())
@@ -278,5 +346,38 @@ mod tests {
             ifconfig_address("\tinet 169.254.7.9 netmask 0xffff0000 broadcast 169.254.255.255\n")
                 .unwrap();
         assert_eq!(a.prefix, 16);
+    }
+
+    #[test]
+    fn only_host_routes_through_a_link_local_gateway_are_treated_as_owned() {
+        let routes = owned_routes(NETSTAT);
+        assert_eq!(
+            routes,
+            vec![RouteEntry {
+                destination: Ipv4Addr::new(169, 254, 9, 3),
+                via: Ipv4Addr::new(169, 254, 1, 1),
+                interface: "bridge0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_relay_gets_forwarding_and_its_route_and_a_stale_one_is_removed() {
+        use link_core::DesiredRouting;
+        use link_core::reconcile::reconcile_routing;
+        let mut backend = MacBackend::new(Fake::manual());
+        let desired = DesiredRouting {
+            forwarding: true,
+            routes: vec![RouteEntry {
+                destination: Ipv4Addr::new(169, 254, 9, 4),
+                via: Ipv4Addr::new(169, 254, 1, 1),
+                interface: "bridge0".into(),
+            }],
+        };
+        reconcile_routing(&mut backend, &desired).unwrap();
+        let ran = &backend.system.ran;
+        assert!(ran.contains(&"route -n delete -host 169.254.9.3".to_owned()));
+        assert!(ran.contains(&"route -n add -host 169.254.9.4 169.254.1.1".to_owned()));
+        assert!(ran.contains(&"sysctl -w net.inet.ip.forwarding=1".to_owned()));
     }
 }

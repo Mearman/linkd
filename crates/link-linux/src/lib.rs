@@ -6,7 +6,7 @@
 
 use link_core::reconcile::{Backend, BackendError, Undo};
 use link_core::system::System;
-use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium};
+use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
@@ -35,6 +35,17 @@ struct IpAddrInfo {
 #[derive(Deserialize)]
 struct IpRouteEntry {
     dev: Option<String>,
+}
+
+/// The kernel routing protocol number linkd tags its routes with, so it can list and remove its
+/// own routes and never touch anyone else's.
+pub const ROUTE_PROTOCOL: &str = "99";
+
+#[derive(Deserialize)]
+struct OwnedRoute {
+    dst: String,
+    gateway: String,
+    dev: String,
 }
 
 /// Linux backend for one machine.
@@ -155,8 +166,33 @@ impl<S: System> Backend for LinuxBackend<S> {
                 }
             })
             .collect();
+        let forwarding = self
+            .system
+            .run(&["sysctl", "-n", "net.ipv4.ip_forward"])
+            .map_err(BackendError)?
+            .trim()
+            == "1";
+        let owned: Vec<OwnedRoute> = serde_json::from_str(
+            &self
+                .system
+                .run(&["ip", "-j", "route", "show", "proto", ROUTE_PROTOCOL])
+                .map_err(BackendError)?,
+        )
+        .map_err(|e| BackendError(format!("ip -j route proto: {e}")))?;
+        let routes = owned
+            .into_iter()
+            .filter_map(|r| {
+                Some(RouteEntry {
+                    destination: r.dst.trim_end_matches("/32").parse().ok()?,
+                    via: r.gateway.parse().ok()?,
+                    interface: r.dev,
+                })
+            })
+            .collect();
         Ok(Inventory {
             interfaces,
+            forwarding,
+            routes,
             ..Inventory::default()
         })
     }
@@ -175,6 +211,72 @@ impl<S: System> Backend for LinuxBackend<S> {
                 self.journal(&undo)?;
                 self.system
                     .run(&["ip", "addr", "add", &cidr, "dev", interface])
+                    .map_err(BackendError)?;
+                Ok(undo)
+            }
+            Action::SetForwarding { enabled } => {
+                let value = if *enabled { "1" } else { "0" };
+                let prior = self
+                    .system
+                    .run(&["sysctl", "-n", "net.ipv4.ip_forward"])
+                    .map_err(BackendError)?;
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!("sysctl -w net.ipv4.ip_forward={}", prior.trim()),
+                };
+                self.journal(&undo)?;
+                self.system
+                    .run(&["sysctl", "-w", &format!("net.ipv4.ip_forward={value}")])
+                    .map_err(BackendError)?;
+                Ok(undo)
+            }
+            Action::AddRoute(route) => {
+                let destination = format!("{}/32", route.destination);
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!(
+                        "ip route del {destination} dev {} proto {ROUTE_PROTOCOL}",
+                        route.interface
+                    ),
+                };
+                self.journal(&undo)?;
+                self.system
+                    .run(&[
+                        "ip",
+                        "route",
+                        "replace",
+                        &destination,
+                        "via",
+                        &route.via.to_string(),
+                        "dev",
+                        &route.interface,
+                        "proto",
+                        ROUTE_PROTOCOL,
+                    ])
+                    .map_err(BackendError)?;
+                Ok(undo)
+            }
+            Action::RemoveRoute(route) => {
+                let destination = format!("{}/32", route.destination);
+                let undo = Undo {
+                    action: action.clone(),
+                    prior: format!(
+                        "ip route replace {destination} via {} dev {} proto {ROUTE_PROTOCOL}",
+                        route.via, route.interface
+                    ),
+                };
+                self.journal(&undo)?;
+                self.system
+                    .run(&[
+                        "ip",
+                        "route",
+                        "del",
+                        &destination,
+                        "dev",
+                        &route.interface,
+                        "proto",
+                        ROUTE_PROTOCOL,
+                    ])
                     .map_err(BackendError)?;
                 Ok(undo)
             }
@@ -226,6 +328,8 @@ mod tests {
         events: Vec<String>,
         ip_addr: String,
         nmcli: String,
+        forwarding: String,
+        owned_routes: String,
     }
 
     impl Fake {
@@ -233,6 +337,8 @@ mod tests {
             let mut f = Fake {
                 ip_addr: IP_ADDR.into(),
                 nmcli: NMCLI.into(),
+                forwarding: "0\n".into(),
+                owned_routes: "[]".into(),
                 ..Fake::default()
             };
             f.files.insert(
@@ -259,6 +365,8 @@ mod tests {
                 ["ip", "-j", "addr"] => Ok(self.ip_addr.clone()),
                 ["ip", "-j", "route", "show", "default"] => Ok(ROUTE.into()),
                 ["nmcli", "-t", "-f", "DEVICE,STATE", "device"] => Ok(self.nmcli.clone()),
+                ["sysctl", "-n", "net.ipv4.ip_forward"] => Ok(self.forwarding.clone()),
+                ["ip", "-j", "route", "show", "proto", "99"] => Ok(self.owned_routes.clone()),
                 other => {
                     self.events.push(other.join(" "));
                     Ok(String::new())
@@ -332,5 +440,38 @@ mod tests {
         assert_ne!(a, link_local_address("m3", "enx1"));
         assert!(a.is_link_local());
         assert!(a.octets()[2] != 0 && a.octets()[3] != 0);
+    }
+
+    #[test]
+    fn owned_routes_and_forwarding_are_read_and_a_relay_is_configured_through_the_journal() {
+        use link_core::DesiredRouting;
+        use link_core::reconcile::reconcile_routing;
+        let mut fake = Fake::spark("10000\n");
+        fake.owned_routes =
+            r#"[{"dst":"169.254.9.9","gateway":"169.254.1.1","dev":"enx0a1b2c3d4e5f","protocol":"99"}]"#
+                .into();
+        let mut backend = LinuxBackend::new(fake, "spark");
+        let inventory = backend.inventory().unwrap();
+        assert_eq!(inventory.routes.len(), 1);
+        assert!(!inventory.forwarding);
+        let desired = DesiredRouting {
+            forwarding: true,
+            routes: vec![RouteEntry {
+                destination: Ipv4Addr::new(169, 254, 9, 3),
+                via: Ipv4Addr::new(169, 254, 1, 1),
+                interface: "enx0a1b2c3d4e5f".into(),
+            }],
+        };
+        let outcome = reconcile_routing(&mut backend, &desired).unwrap();
+        let events = &backend.system.events;
+        for expected in [
+            "sysctl -w net.ipv4.ip_forward=1",
+            "ip route replace 169.254.9.3/32 via 169.254.1.1 dev enx0a1b2c3d4e5f proto 99",
+            "ip route del 169.254.9.9/32 dev enx0a1b2c3d4e5f proto 99",
+        ] {
+            assert!(events.iter().any(|e| e == expected), "missing {expected}");
+        }
+        assert!(outcome.applied.len() >= 3);
+        assert!(backend.system.files[JOURNAL_PATH].contains("ip_forward=0"));
     }
 }

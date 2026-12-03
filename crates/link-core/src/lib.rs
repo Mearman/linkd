@@ -59,9 +59,30 @@ pub struct Interface {
     pub manager_owned: bool,
 }
 
+/// A host route linkd installs to reach a machine that is not directly cabled, through the
+/// neighbour on `interface` whose address is `via`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RouteEntry {
+    pub destination: Ipv4Addr,
+    pub via: Ipv4Addr,
+    pub interface: String,
+}
+
+/// The routing state a node wants on its host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesiredRouting {
+    /// Whether this machine relays traffic for others, so only computed relays forward.
+    pub forwarding: bool,
+    pub routes: Vec<RouteEntry>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inventory {
     pub interfaces: Vec<Interface>,
+    /// Whether the host currently forwards IP traffic between interfaces.
+    pub forwarding: bool,
+    /// The routes linkd owns on the host; routes it did not install are never listed.
+    pub routes: Vec<RouteEntry>,
     /// Peer devices the backend can see on a port but that expose no network function, typically
     /// because macOS is waiting for the user to approve the accessory.
     pub blocked_accessories: Vec<String>,
@@ -71,9 +92,41 @@ pub struct Inventory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Give the interface automatic link-local addressing, so peers need no agreed subnet.
-    AssignLinkLocal { interface: String },
+    AssignLinkLocal {
+        interface: String,
+    },
     /// Stop the network manager reconfiguring the interface.
-    MarkUnmanaged { interface: String },
+    MarkUnmanaged {
+        interface: String,
+    },
+    /// Turn IP forwarding on or off for the whole host.
+    SetForwarding {
+        enabled: bool,
+    },
+    AddRoute(RouteEntry),
+    RemoveRoute(RouteEntry),
+}
+
+/// Actions that bring the host's forwarding flag and linkd-owned routes to the desired state.
+/// Routes linkd does not own never appear in the inventory, so they are never removed.
+pub fn plan_routing(inventory: &Inventory, desired: &DesiredRouting) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if inventory.forwarding != desired.forwarding {
+        actions.push(Action::SetForwarding {
+            enabled: desired.forwarding,
+        });
+    }
+    for route in &inventory.routes {
+        if !desired.routes.contains(route) {
+            actions.push(Action::RemoveRoute(route.clone()));
+        }
+    }
+    for route in &desired.routes {
+        if !inventory.routes.contains(route) {
+            actions.push(Action::AddRoute(route.clone()));
+        }
+    }
+    actions
 }
 
 /// A finding for the operator, with no automatic fix.

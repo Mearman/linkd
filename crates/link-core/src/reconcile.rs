@@ -4,7 +4,7 @@
 //! the undo entry that restores the prior state. [`reconcile`] runs one read, plan and apply
 //! round; running it again on an unchanged system applies nothing.
 
-use crate::{Action, Diagnosis, Inventory, plan};
+use crate::{Action, DesiredRouting, Diagnosis, Inventory, plan, plan_routing};
 
 /// What a backend can fail with; carries the backend's own message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,18 +35,37 @@ pub struct Outcome {
     pub diagnoses: Vec<Diagnosis>,
 }
 
-/// Reads the system, plans, and applies each action in order. Stops at the first failure and
-/// returns it, so a partial round is never reported as complete. Actions applied before the
-/// failure stay applied; their undo entries are already durable in the backend (see
-/// [`Backend::apply`]), so they can still be reverted.
+/// Reads the system, plans link configuration, and applies each action in order. Stops at the
+/// first failure and returns it, so a partial round is never reported as complete. Actions
+/// applied before the failure stay applied; their undo entries are already durable in the
+/// backend (see [`Backend::apply`]), so they can still be reverted.
 pub fn reconcile(backend: &mut impl Backend) -> Result<Outcome, BackendError> {
+    round(backend, None)
+}
+
+/// Like [`reconcile`], and also brings forwarding and linkd-owned routes to `desired`.
+pub fn reconcile_routing(
+    backend: &mut impl Backend,
+    desired: &DesiredRouting,
+) -> Result<Outcome, BackendError> {
+    round(backend, Some(desired))
+}
+
+fn round(
+    backend: &mut impl Backend,
+    desired: Option<&DesiredRouting>,
+) -> Result<Outcome, BackendError> {
     let inventory = backend.inventory()?;
     let plan = plan(&inventory);
+    let mut actions = plan.actions;
+    if let Some(desired) = desired {
+        actions.extend(plan_routing(&inventory, desired));
+    }
     let mut outcome = Outcome {
         diagnoses: plan.diagnoses,
         ..Outcome::default()
     };
-    for action in &plan.actions {
+    for action in &actions {
         outcome.applied.push(backend.apply(action)?);
     }
     Ok(outcome)
@@ -99,6 +118,9 @@ mod tests {
                         i.manager_owned = false;
                     }
                 }
+                Action::SetForwarding { enabled } => self.inventory.forwarding = *enabled,
+                Action::AddRoute(route) => self.inventory.routes.push(route.clone()),
+                Action::RemoveRoute(route) => self.inventory.routes.retain(|r| r != route),
             }
             Ok(Undo {
                 action: action.clone(),
@@ -144,5 +166,72 @@ mod tests {
             fail_apply: true,
         };
         assert_eq!(reconcile(&mut fake), Err(BackendError("refused".into())));
+    }
+
+    fn route(dest: u8) -> crate::RouteEntry {
+        crate::RouteEntry {
+            destination: Ipv4Addr::new(169, 254, 9, dest),
+            via: Ipv4Addr::new(169, 254, 1, 1),
+            interface: "bridge0".into(),
+        }
+    }
+
+    #[test]
+    fn routes_and_forwarding_converge_then_stay_put() {
+        let mut fake = Fake {
+            inventory: Inventory::default(),
+            fail_apply: false,
+        };
+        let desired = DesiredRouting {
+            forwarding: true,
+            routes: vec![route(1), route(2)],
+        };
+        assert_eq!(
+            reconcile_routing(&mut fake, &desired)
+                .unwrap()
+                .applied
+                .len(),
+            3
+        );
+        assert!(fake.inventory.forwarding);
+        assert!(
+            reconcile_routing(&mut fake, &desired)
+                .unwrap()
+                .applied
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_stale_route_is_removed_and_forwarding_is_switched_off_when_no_longer_a_relay() {
+        let mut fake = Fake {
+            inventory: Inventory {
+                forwarding: true,
+                routes: vec![route(1), route(2)],
+                ..Inventory::default()
+            },
+            fail_apply: false,
+        };
+        let desired = DesiredRouting {
+            forwarding: false,
+            routes: vec![route(2)],
+        };
+        let outcome = reconcile_routing(&mut fake, &desired).unwrap();
+        assert_eq!(outcome.applied.len(), 2);
+        assert_eq!(fake.inventory.routes, vec![route(2)]);
+        assert!(!fake.inventory.forwarding);
+    }
+
+    #[test]
+    fn plain_reconcile_leaves_routing_alone() {
+        let mut fake = Fake {
+            inventory: Inventory {
+                forwarding: true,
+                routes: vec![route(1)],
+                ..Inventory::default()
+            },
+            fail_apply: false,
+        };
+        assert!(reconcile(&mut fake).unwrap().applied.is_empty());
     }
 }

@@ -33,6 +33,17 @@ fn hex32(text: &str) -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
+/// The public key for a seed, as 64 lower-case hexadecimal digits: what a peer pins.
+pub fn public_key_hex(seed_file_contents: &str) -> Result<String, String> {
+    let key = SigningKey::from_bytes(&hex32(seed_file_contents)?);
+    Ok(key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         serde_json::from_str(text).map_err(|e| format!("config: {e}"))
@@ -93,5 +104,11 @@ mod tests {
         assert!(config.peer_keys().is_err());
         assert!(config.signing_key("short").is_err());
         assert!(config.signing_key(&"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn the_public_key_for_a_seed_is_the_one_peers_pin() {
+        assert_eq!(public_key_hex(SEED).unwrap(), public_hex());
+        assert!(public_key_hex("short").is_err());
     }
 }

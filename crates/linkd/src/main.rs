@@ -42,10 +42,26 @@ impl Prober for CarrierProber {
     }
 }
 
+/// `linkd pubkey <config.json>`: prints the public key peers must pin, from the configured seed.
+fn print_public_key(path: &str) -> Result<(), String> {
+    let host = Host;
+    let config = Config::parse(&host.read(path).ok_or(format!("{path}: cannot read"))?)?;
+    let seed = host
+        .read(&config.signing_key_file)
+        .ok_or(format!("{}: cannot read", config.signing_key_file))?;
+    println!("{}", linkd::config::public_key_hex(&seed)?);
+    Ok(())
+}
+
 fn start() -> Result<(), String> {
-    let path = std::env::args()
-        .nth(1)
-        .ok_or("usage: linkd <config.json>")?;
+    let mut args = std::env::args().skip(1);
+    let first = args
+        .next()
+        .ok_or("usage: linkd <config.json> | linkd pubkey <config.json>")?;
+    if first == "pubkey" {
+        return print_public_key(&args.next().ok_or("usage: linkd pubkey <config.json>")?);
+    }
+    let path = first;
     let host = Host;
     let config = Config::parse(&host.read(&path).ok_or(format!("{path}: cannot read"))?)?;
     let seed = host

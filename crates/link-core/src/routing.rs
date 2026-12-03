@@ -112,11 +112,11 @@ mod tests {
     }
 
     #[test]
-    fn every_ring_node_relays_for_some_pair() {
+    fn tie_break_makes_the_smaller_ids_the_relays() {
         let r = routes(&ring([true; 4]));
         assert_eq!(
             r.forwarders,
-            BTreeSet::from(["A".to_string(), "C".to_string()])
+            BTreeSet::from(["A".to_string(), "B".to_string()])
         );
     }
 

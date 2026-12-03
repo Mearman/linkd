@@ -1,0 +1,253 @@
+//! Pure planning for direct machine-to-machine links.
+//!
+//! The planner maps an [`Inventory`] (what a backend observed) to a [`Plan`] (actions to apply and
+//! diagnoses to report). It performs no I/O, so every rule is testable from captured states.
+
+use std::net::Ipv4Addr;
+
+/// Physical medium of a direct link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    Thunderbolt,
+    /// A Mac's USB-C network function (NCM) seen from the other end.
+    UsbNcm,
+}
+
+/// An IPv4 address with its prefix length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Address {
+    /// Whether the address lies in 169.254.0.0/16.
+    pub fn is_link_local(&self) -> bool {
+        self.ip.is_link_local()
+    }
+}
+
+/// How an interface got its address, which decides whether the planner may replace it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressSource {
+    Automatic,
+    /// A deliberate operator choice, kept unless replacement is requested.
+    Manual,
+}
+
+/// One interface as observed by a backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub name: String,
+    /// `None` for an interface that is not a direct link (Wi-Fi, Ethernet, Tailscale and so on).
+    pub medium: Option<Medium>,
+    /// A cable with a live peer is attached.
+    pub carrier: bool,
+    pub address: Option<(Address, AddressSource)>,
+    /// Carries the default route, so it is never touched.
+    pub default_route: bool,
+    /// Negotiated link speed in Mbit/s, when the backend can read it.
+    pub speed_mbps: Option<u32>,
+    /// Whether the network manager would reconfigure this interface behind the daemon's back.
+    pub manager_owned: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub interfaces: Vec<Interface>,
+}
+
+/// A change a backend must apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Give the interface automatic link-local addressing, so peers need no agreed subnet.
+    AssignLinkLocal { interface: String },
+    /// Stop the network manager reconfiguring the interface.
+    MarkUnmanaged { interface: String },
+}
+
+/// A finding for the operator, with no automatic fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Diagnosis {
+    NoPeer {
+        interface: String,
+    },
+    /// A USB link below the minimum useful speed, typically a plug that needs turning over.
+    UsbDegraded {
+        interface: String,
+        speed_mbps: u32,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub actions: Vec<Action>,
+    pub diagnoses: Vec<Diagnosis>,
+}
+
+/// A USB link below this speed trained only the USB 2 pair.
+pub const USB_MIN_SPEED_MBPS: u32 = 5_000;
+
+/// Plans changes for every direct-link interface in the inventory.
+pub fn plan(inventory: &Inventory) -> Plan {
+    let mut plan = Plan::default();
+    for iface in &inventory.interfaces {
+        let Some(medium) = iface.medium else { continue };
+        if iface.default_route {
+            continue;
+        }
+        if iface.manager_owned {
+            plan.actions.push(Action::MarkUnmanaged {
+                interface: iface.name.clone(),
+            });
+        }
+        if !iface.carrier {
+            plan.diagnoses.push(Diagnosis::NoPeer {
+                interface: iface.name.clone(),
+            });
+            continue;
+        }
+        if medium == Medium::UsbNcm
+            && let Some(speed_mbps) = iface.speed_mbps
+            && speed_mbps < USB_MIN_SPEED_MBPS
+        {
+            plan.diagnoses.push(Diagnosis::UsbDegraded {
+                interface: iface.name.clone(),
+                speed_mbps,
+            });
+        }
+        let usable = matches!(iface.address, Some((_, AddressSource::Manual)))
+            || matches!(iface.address, Some((a, _)) if a.is_link_local());
+        if !usable {
+            plan.actions.push(Action::AssignLinkLocal {
+                interface: iface.name.clone(),
+            });
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(name: &str, medium: Medium) -> Interface {
+        Interface {
+            name: name.into(),
+            medium: Some(medium),
+            carrier: true,
+            address: None,
+            default_route: false,
+            speed_mbps: None,
+            manager_owned: false,
+        }
+    }
+
+    fn plan_one(iface: Interface) -> Plan {
+        plan(&Inventory {
+            interfaces: vec![iface],
+        })
+    }
+
+    #[test]
+    fn unaddressed_link_gets_link_local() {
+        let p = plan_one(link("bridge0", Medium::Thunderbolt));
+        assert_eq!(
+            p.actions,
+            vec![Action::AssignLinkLocal {
+                interface: "bridge0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn existing_link_local_is_left_alone() {
+        let mut i = link("bridge0", Medium::Thunderbolt);
+        i.address = Some((
+            Address {
+                ip: Ipv4Addr::new(169, 254, 170, 61),
+                prefix: 16,
+            },
+            AddressSource::Automatic,
+        ));
+        assert!(plan_one(i).actions.is_empty());
+    }
+
+    #[test]
+    fn manual_address_is_kept() {
+        let mut i = link("bridge0", Medium::Thunderbolt);
+        i.address = Some((
+            Address {
+                ip: Ipv4Addr::new(10, 42, 0, 2),
+                prefix: 24,
+            },
+            AddressSource::Manual,
+        ));
+        assert!(plan_one(i).actions.is_empty());
+    }
+
+    #[test]
+    fn automatic_non_link_local_address_is_replaced() {
+        let mut i = link("bridge0", Medium::Thunderbolt);
+        i.address = Some((
+            Address {
+                ip: Ipv4Addr::new(10, 42, 0, 2),
+                prefix: 24,
+            },
+            AddressSource::Automatic,
+        ));
+        assert_eq!(plan_one(i).actions.len(), 1);
+    }
+
+    #[test]
+    fn default_route_and_non_link_interfaces_are_never_touched() {
+        let mut routed = link("en0", Medium::Thunderbolt);
+        routed.default_route = true;
+        let mut other = link("utun3", Medium::Thunderbolt);
+        other.medium = None;
+        let p = plan(&Inventory {
+            interfaces: vec![routed, other],
+        });
+        assert_eq!(p, Plan::default());
+    }
+
+    #[test]
+    fn missing_peer_is_diagnosed_not_configured() {
+        let mut i = link("bridge0", Medium::Thunderbolt);
+        i.carrier = false;
+        let p = plan_one(i);
+        assert!(p.actions.is_empty());
+        assert_eq!(
+            p.diagnoses,
+            vec![Diagnosis::NoPeer {
+                interface: "bridge0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn slow_usb_link_is_diagnosed() {
+        let mut i = link("enx1", Medium::UsbNcm);
+        i.speed_mbps = Some(480);
+        let p = plan_one(i);
+        assert_eq!(
+            p.diagnoses,
+            vec![Diagnosis::UsbDegraded {
+                interface: "enx1".into(),
+                speed_mbps: 480
+            }]
+        );
+    }
+
+    #[test]
+    fn fast_usb_link_is_not_flagged_and_manager_owned_is_unmanaged() {
+        let mut i = link("enx1", Medium::UsbNcm);
+        i.speed_mbps = Some(10_000);
+        i.manager_owned = true;
+        let p = plan_one(i);
+        assert!(p.diagnoses.is_empty());
+        assert!(p.actions.contains(&Action::MarkUnmanaged {
+            interface: "enx1".into()
+        }));
+    }
+}

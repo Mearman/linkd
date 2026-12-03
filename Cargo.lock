@@ -200,6 +200,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-macos"
+version = "0.1.0"
+dependencies = [
+ "link-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "link-proto"
 version = "0.1.0"
 dependencies = [

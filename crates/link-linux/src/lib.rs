@@ -5,6 +5,7 @@
 //! against captured output without touching a machine.
 
 use link_core::reconcile::{Backend, BackendError, Undo};
+use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
@@ -14,15 +15,6 @@ pub const JOURNAL_PATH: &str = "/var/lib/linkd/journal";
 
 /// The prefix length of the link-local network (169.254.0.0/16).
 const LINK_LOCAL_PREFIX: u8 = 16;
-
-/// Everything the backend needs from the host.
-pub trait System {
-    /// Reads a file, or `None` when it does not exist.
-    fn read(&self, path: &str) -> Option<String>;
-    fn write(&mut self, path: &str, contents: &str) -> Result<(), String>;
-    /// Runs a command and returns its standard output.
-    fn run(&mut self, argv: &[&str]) -> Result<String, String>;
-}
 
 #[derive(Deserialize)]
 struct IpAddrEntry {

@@ -242,6 +242,7 @@ dependencies = [
  "link-linux",
  "link-macos",
  "link-windows",
+ "serde_json",
 ]
 
 [[package]]

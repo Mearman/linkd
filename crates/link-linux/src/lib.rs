@@ -80,6 +80,20 @@ impl<S: System> LinuxBackend<S> {
         }
     }
 
+    /// Whether the interface is a physical wired Ethernet NIC: Ethernet framing, a hardware
+    /// device behind it, and none of the virtual or wireless kinds, which carry a `DEVTYPE`.
+    fn is_wired_ethernet(&self, interface: &str) -> bool {
+        let net = format!("/sys/class/net/{interface}");
+        self.system
+            .read(&format!("{net}/type"))
+            .is_some_and(|t| t.trim() == "1")
+            && self
+                .system
+                .read(&format!("{net}/uevent"))
+                .is_some_and(|u| !u.lines().any(|l| l.starts_with("DEVTYPE=")))
+            && self.system.read(&format!("{net}/device/uevent")).is_some()
+    }
+
     fn speed_mbps(&self, interface: &str) -> Option<u32> {
         self.system
             .read(&format!("/sys/class/net/{interface}/speed"))?
@@ -209,6 +223,14 @@ impl<S: System> Backend for LinuxBackend<S> {
                 .filter_map(|l| l.split_once(':'))
                 .any(|(device, state)| device == name && !state.starts_with("unmanaged"))
         };
+        let in_use = |name: &str| {
+            nm.lines()
+                .filter_map(|l| l.split_once(':'))
+                .any(|(device, state)| {
+                    device == name
+                        && (state.starts_with("connected") || state.starts_with("connecting"))
+                })
+        };
         let interfaces = addrs
             .into_iter()
             .map(|entry| {
@@ -231,13 +253,25 @@ impl<S: System> Backend for LinuxBackend<S> {
                             source,
                         ))
                     });
+                let carrier = entry.operstate == "UP";
+                let default_route = routes
+                    .iter()
+                    .any(|r| r.dev.as_deref() == Some(&entry.ifname));
+                // A wired NIC with a cable and nothing using it is a direct-link candidate. One
+                // that has an address, carries the default route or is connected through the
+                // network manager is on a LAN, and is left alone.
+                let free = carrier
+                    && address.is_none()
+                    && !default_route
+                    && !in_use(&entry.ifname)
+                    && self.is_wired_ethernet(&entry.ifname);
                 Interface {
-                    medium: self.medium(&entry.ifname),
-                    carrier: entry.operstate == "UP",
+                    medium: self
+                        .medium(&entry.ifname)
+                        .or(free.then_some(Medium::DirectEthernet)),
+                    carrier,
                     address,
-                    default_route: routes
-                        .iter()
-                        .any(|r| r.dev.as_deref() == Some(&entry.ifname)),
+                    default_route,
                     speed_mbps: self.speed_mbps(&entry.ifname),
                     manager_owned: managed(&entry.ifname),
                     name: entry.ifname,
@@ -693,5 +727,89 @@ mod tests {
             None
         );
         assert_eq!(ipv4_from_gid("not a gid"), None);
+    }
+
+    // SYNTHETIC: a plain wired NIC as sysfs describes one (type 1, no DEVTYPE, a device behind it).
+    fn plain_nic(address: &str, nm_state: &str, devtype: &str) -> Fake {
+        let mut fake = Fake::spark("10000\n");
+        fake.files
+            .insert("/sys/class/net/enp3s0/type".into(), "1\n".into());
+        fake.files.insert(
+            "/sys/class/net/enp3s0/uevent".into(),
+            format!("INTERFACE=enp3s0\n{devtype}"),
+        );
+        fake.files.insert(
+            "/sys/class/net/enp3s0/device/uevent".into(),
+            "DRIVER=r8169\n".into(),
+        );
+        fake.ip_addr =
+            format!(r#"[{{"ifname":"enp3s0","operstate":"UP","addr_info":[{address}]}}]"#);
+        fake.nmcli = format!("enp3s0:{nm_state}\n");
+        fake
+    }
+
+    fn medium_of(fake: Fake) -> Option<Medium> {
+        LinuxBackend::new(fake, "host")
+            .inventory()
+            .unwrap()
+            .interfaces[0]
+            .medium
+    }
+
+    #[test]
+    fn a_cabled_wired_nic_that_nothing_uses_is_a_direct_ethernet_link() {
+        assert_eq!(
+            medium_of(plain_nic("", "disconnected", "")),
+            Some(Medium::DirectEthernet)
+        );
+        assert_eq!(
+            medium_of(plain_nic("", "unmanaged", "")),
+            Some(Medium::DirectEthernet)
+        );
+    }
+
+    #[test]
+    fn a_wired_nic_that_is_in_use_or_addressed_or_not_ethernet_is_left_alone() {
+        assert_eq!(
+            medium_of(plain_nic("", "connected", "")),
+            None,
+            "the network manager uses it"
+        );
+        assert_eq!(
+            medium_of(plain_nic("", "connecting (getting IP configuration)", "")),
+            None
+        );
+        assert_eq!(
+            medium_of(plain_nic(
+                r#"{"family":"inet","local":"192.168.1.5","prefixlen":24}"#,
+                "unmanaged",
+                ""
+            )),
+            None,
+            "it has an address"
+        );
+        assert_eq!(
+            medium_of(plain_nic("", "disconnected", "DEVTYPE=wlan\n")),
+            None,
+            "wireless"
+        );
+        assert_eq!(
+            medium_of(plain_nic("", "disconnected", "DEVTYPE=bridge\n")),
+            None,
+            "a bridge"
+        );
+    }
+
+    #[test]
+    fn a_free_wired_nic_is_given_link_local_addressing_by_the_planner() {
+        let mut backend = LinuxBackend::new(plain_nic("", "disconnected", ""), "host");
+        let inventory = backend.inventory().unwrap();
+        assert!(
+            link_core::plan(&inventory)
+                .actions
+                .contains(&Action::AssignLinkLocal {
+                    interface: "enp3s0".into()
+                })
+        );
     }
 }

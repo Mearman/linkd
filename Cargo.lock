@@ -191,6 +191,13 @@ name = "link-core"
 version = "0.1.0"
 
 [[package]]
+name = "link-host"
+version = "0.1.0"
+dependencies = [
+ "link-core",
+]
+
+[[package]]
 name = "link-linux"
 version = "0.1.0"
 dependencies = [
@@ -215,6 +222,16 @@ dependencies = [
  "ed25519-dalek",
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "linkctl"
+version = "0.1.0"
+dependencies = [
+ "link-core",
+ "link-host",
+ "link-linux",
+ "link-macos",
 ]
 
 [[package]]

@@ -24,8 +24,9 @@ pub trait Backend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undo {
     pub action: Action,
-    /// Backend-defined description of the prior state, enough to restore it.
-    pub prior: String,
+    /// The commands, in order, that restore the state the action replaced. Empty when the action
+    /// changed nothing that needs restoring.
+    pub steps: Vec<Vec<String>>,
 }
 
 /// The result of one reconcile round.
@@ -124,7 +125,7 @@ mod tests {
             }
             Ok(Undo {
                 action: action.clone(),
-                prior: "fake".into(),
+                steps: Vec::new(),
             })
         }
     }

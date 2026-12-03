@@ -1,0 +1,172 @@
+//! The write-ahead journal of applied changes, and reverting them.
+//!
+//! Each applied action records the commands that undo it. The entry is written before the change
+//! is made, so a crash between the write and the change leaves a harmless entry and a crash after
+//! the change leaves a way back. [`revert`] runs the newest entry's commands first.
+
+use crate::reconcile::Undo;
+use crate::system::System;
+
+const FIELD: char = '\t';
+const STEP: char = '\u{1e}';
+const ARG: char = '\u{1f}';
+
+/// Builds one command's argument vector.
+pub fn command(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| (*p).to_owned()).collect()
+}
+
+fn encode(undo: &Undo) -> Result<String, String> {
+    let description = format!("{:?}", undo.action);
+    let steps: Vec<String> = undo
+        .steps
+        .iter()
+        .map(|s| s.join(&ARG.to_string()))
+        .collect();
+    let line = format!("{description}{FIELD}{}", steps.join(&STEP.to_string()));
+    let separators = line.matches(FIELD).count();
+    if line.contains('\n')
+        || separators != 1
+        || undo
+            .steps
+            .iter()
+            .flatten()
+            .any(|a| a.contains([STEP, ARG, '\n']))
+    {
+        return Err(format!(
+            "journal entry cannot be encoded safely: {description}"
+        ));
+    }
+    Ok(line)
+}
+
+fn decode(line: &str) -> Vec<Vec<String>> {
+    let (_, steps) = line.split_once(FIELD).unwrap_or_default();
+    steps
+        .split(STEP)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(ARG).map(str::to_owned).collect())
+        .collect()
+}
+
+/// Appends an entry to the journal at `path`. Fails loudly, since a change that cannot be
+/// journalled must not be made.
+pub fn append(system: &mut impl System, path: &str, undo: &Undo) -> Result<(), String> {
+    let mut text = system.read(path).unwrap_or_default();
+    text.push_str(&encode(undo)?);
+    text.push('\n');
+    system.write(path, &text)
+}
+
+/// Runs every journalled entry's undo commands, newest entry first, removing each entry once all
+/// its commands succeed. Stops at the first failing command and leaves that entry and every older
+/// one in place, so a revert can be retried. Returns how many entries were reverted.
+pub fn revert(system: &mut impl System, path: &str) -> Result<usize, String> {
+    let text = system.read(path).unwrap_or_default();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mut reverted = 0;
+    while let Some(line) = lines.last() {
+        for step in decode(line) {
+            let argv: Vec<&str> = step.iter().map(String::as_str).collect();
+            if let Err(e) = system.run(&argv) {
+                system.write(path, &join(&lines))?;
+                return Err(format!("{}: {e}", step.join(" ")));
+            }
+        }
+        lines.pop();
+        reverted += 1;
+    }
+    system.write(path, &join(&lines))?;
+    Ok(reverted)
+}
+
+fn join(lines: &[&str]) -> String {
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Action;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Fake {
+        files: BTreeMap<String, String>,
+        ran: Vec<String>,
+        fail_on: Option<String>,
+    }
+
+    impl System for Fake {
+        fn read(&self, path: &str) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+        fn write(&mut self, path: &str, contents: &str) -> Result<(), String> {
+            self.files.insert(path.into(), contents.into());
+            Ok(())
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            let line = argv.join(" ");
+            if self.fail_on.as_deref() == Some(line.as_str()) {
+                return Err("refused".into());
+            }
+            self.ran.push(line);
+            Ok(String::new())
+        }
+    }
+
+    fn entry(interface: &str, steps: Vec<Vec<String>>) -> Undo {
+        Undo {
+            action: Action::AssignLinkLocal {
+                interface: interface.into(),
+            },
+            steps,
+        }
+    }
+
+    #[test]
+    fn revert_runs_newest_first_and_empties_the_journal() {
+        let mut fake = Fake::default();
+        append(
+            &mut fake,
+            "/j",
+            &entry(
+                "a",
+                vec![command(&["undo", "a1"]), command(&["undo", "a2"])],
+            ),
+        )
+        .unwrap();
+        append(&mut fake, "/j", &entry("b", vec![command(&["undo", "b"])])).unwrap();
+        assert_eq!(revert(&mut fake, "/j"), Ok(2));
+        assert_eq!(fake.ran, ["undo b", "undo a1", "undo a2"]);
+        assert_eq!(fake.files["/j"], "");
+        assert_eq!(
+            revert(&mut fake, "/j"),
+            Ok(0),
+            "a second revert has nothing to do"
+        );
+    }
+
+    #[test]
+    fn a_failing_undo_keeps_that_entry_and_older_ones_for_a_retry() {
+        let mut fake = Fake::default();
+        append(&mut fake, "/j", &entry("a", vec![command(&["undo", "a"])])).unwrap();
+        append(&mut fake, "/j", &entry("b", vec![command(&["undo", "b"])])).unwrap();
+        append(&mut fake, "/j", &entry("c", vec![command(&["undo", "c"])])).unwrap();
+        fake.fail_on = Some("undo b".into());
+        assert!(revert(&mut fake, "/j").unwrap_err().contains("undo b"));
+        assert_eq!(fake.ran, ["undo c"]);
+        assert_eq!(fake.files["/j"].lines().count(), 2);
+        fake.fail_on = None;
+        assert_eq!(revert(&mut fake, "/j"), Ok(2));
+        assert_eq!(fake.ran, ["undo c", "undo b", "undo a"]);
+    }
+
+    #[test]
+    fn an_argument_that_would_break_the_format_is_refused_before_any_change() {
+        let mut fake = Fake::default();
+        let bad = entry("a", vec![command(&["undo", "line\nbreak"])]);
+        assert!(append(&mut fake, "/j", &bad).is_err());
+        assert!(fake.files.is_empty());
+    }
+}

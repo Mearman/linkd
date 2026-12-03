@@ -4,11 +4,15 @@
 //! Every host interaction goes through [`System`], so parsing and apply logic are tested against
 //! output captured from a real Mac without touching one.
 
+use link_core::journal::{self, command};
 use link_core::reconcile::{Backend, BackendError, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
+
+/// Where applied changes are recorded, before they are made, so they can be reverted.
+pub const JOURNAL_PATH: &str = "/var/db/linkd/journal";
 
 /// The hardware port macOS gives the bridge that joins every Thunderbolt port.
 const BRIDGE_PORT: &str = "Thunderbolt Bridge";
@@ -101,6 +105,11 @@ impl<S: System> MacBackend<S> {
     fn run(&mut self, argv: &[&str]) -> Result<String, BackendError> {
         self.system.run(argv).map_err(BackendError)
     }
+
+    /// Records the change before it is made, so a crash after the change can still be reverted.
+    fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
+        journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
+    }
 }
 
 impl<S: System> Backend for MacBackend<S> {
@@ -171,15 +180,38 @@ impl<S: System> Backend for MacBackend<S> {
                     )));
                 }
                 let info = self.run(&["networksetup", "-getinfo", BRIDGE_PORT])?;
-                let mut prior = info.lines();
+                let steps = match info.lines().next() {
+                    Some("DHCP Configuration") => Vec::new(),
+                    Some("Manual Configuration") => {
+                        let field = |name: &str| {
+                            info.lines()
+                                .find_map(|l| l.strip_prefix(name))
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty() && *v != "(null)" && *v != "none")
+                        };
+                        match (field("IP address:"), field("Subnet mask:")) {
+                            (Some(ip), Some(mask)) => vec![command(&[
+                                "networksetup",
+                                "-setmanual",
+                                BRIDGE_PORT,
+                                ip,
+                                mask,
+                                field("Router:").unwrap_or(ip),
+                            ])],
+                            _ => vec![command(&["networksetup", "-setv4off", BRIDGE_PORT])],
+                        }
+                    }
+                    other => {
+                        return Err(BackendError(format!(
+                            "cannot record how to restore the Thunderbolt Bridge from {other:?}"
+                        )));
+                    }
+                };
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!(
-                        "{} | {}",
-                        prior.next().unwrap_or_default(),
-                        prior.next().unwrap_or_default()
-                    ),
+                    steps,
                 };
+                self.journal(&undo)?;
                 // DHCP with no server falls back to a self-assigned link-local address, so two
                 // Macs need no agreed subnet.
                 self.run(&["networksetup", "-setdhcp", BRIDGE_PORT])?;
@@ -189,8 +221,13 @@ impl<S: System> Backend for MacBackend<S> {
                 let prior = self.run(&["sysctl", "-n", "net.inet.ip.forwarding"])?;
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("sysctl -w net.inet.ip.forwarding={}", prior.trim()),
+                    steps: vec![command(&[
+                        "sysctl",
+                        "-w",
+                        &format!("net.inet.ip.forwarding={}", prior.trim()),
+                    ])],
                 };
+                self.journal(&undo)?;
                 let value = if *enabled { "1" } else { "0" };
                 self.run(&["sysctl", "-w", &format!("net.inet.ip.forwarding={value}")])?;
                 Ok(undo)
@@ -199,8 +236,9 @@ impl<S: System> Backend for MacBackend<S> {
                 let destination = route.destination.to_string();
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("route -n delete -host {destination}"),
+                    steps: vec![command(&["route", "-n", "delete", "-host", &destination])],
                 };
+                self.journal(&undo)?;
                 self.run(&[
                     "route",
                     "-n",
@@ -215,8 +253,16 @@ impl<S: System> Backend for MacBackend<S> {
                 let destination = route.destination.to_string();
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("route -n add -host {destination} {}", route.via),
+                    steps: vec![command(&[
+                        "route",
+                        "-n",
+                        "add",
+                        "-host",
+                        &destination,
+                        &route.via.to_string(),
+                    ])],
                 };
+                self.journal(&undo)?;
                 self.run(&["route", "-n", "delete", "-host", &destination])?;
                 Ok(undo)
             }
@@ -265,8 +311,9 @@ mod tests {
         fn read(&self, _: &str) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str, _: &str) -> Result<(), String> {
-            Err("macOS backend writes no files".into())
+        fn write(&mut self, path: &str, contents: &str) -> Result<(), String> {
+            self.ran.push(format!("journal {path} {}", contents.len()));
+            Ok(())
         }
         fn run(&mut self, argv: &[&str]) -> Result<String, String> {
             match argv {
@@ -316,10 +363,10 @@ mod tests {
         let mut backend = MacBackend::new(fake);
         let outcome = reconcile(&mut backend).unwrap();
         assert_eq!(outcome.applied.len(), 1);
-        assert_eq!(
-            backend.system.ran,
-            ["networksetup -setdhcp Thunderbolt Bridge"]
-        );
+        let ran = &backend.system.ran;
+        assert_eq!(ran.len(), 2);
+        assert!(ran[0].starts_with("journal /var/db/linkd/journal"));
+        assert_eq!(ran[1], "networksetup -setdhcp Thunderbolt Bridge");
     }
 
     #[test]

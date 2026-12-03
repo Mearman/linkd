@@ -4,6 +4,7 @@
 //! Every host interaction goes through [`System`], so the parsing and the apply logic are tested
 //! against captured output without touching a machine.
 
+use link_core::journal::{self, command};
 use link_core::reconcile::{Backend, BackendError, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
@@ -85,9 +86,7 @@ impl<S: System> LinuxBackend<S> {
 
     /// Records the change before it is made, so a crash after the change can still be reverted.
     fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
-        let mut text = self.system.read(JOURNAL_PATH).unwrap_or_default();
-        text.push_str(&format!("{:?}\n", undo));
-        self.system.write(JOURNAL_PATH, &text).map_err(BackendError)
+        journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
     }
 }
 
@@ -206,7 +205,7 @@ impl<S: System> Backend for LinuxBackend<S> {
                 );
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("ip addr del {cidr} dev {interface}"),
+                    steps: vec![command(&["ip", "addr", "del", &cidr, "dev", interface])],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -222,7 +221,11 @@ impl<S: System> Backend for LinuxBackend<S> {
                     .map_err(BackendError)?;
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("sysctl -w net.ipv4.ip_forward={}", prior.trim()),
+                    steps: vec![command(&[
+                        "sysctl",
+                        "-w",
+                        &format!("net.ipv4.ip_forward={}", prior.trim()),
+                    ])],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -234,10 +237,16 @@ impl<S: System> Backend for LinuxBackend<S> {
                 let destination = format!("{}/32", route.destination);
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!(
-                        "ip route del {destination} dev {} proto {ROUTE_PROTOCOL}",
-                        route.interface
-                    ),
+                    steps: vec![command(&[
+                        "ip",
+                        "route",
+                        "del",
+                        &destination,
+                        "dev",
+                        &route.interface,
+                        "proto",
+                        ROUTE_PROTOCOL,
+                    ])],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -260,10 +269,18 @@ impl<S: System> Backend for LinuxBackend<S> {
                 let destination = format!("{}/32", route.destination);
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!(
-                        "ip route replace {destination} via {} dev {} proto {ROUTE_PROTOCOL}",
-                        route.via, route.interface
-                    ),
+                    steps: vec![command(&[
+                        "ip",
+                        "route",
+                        "replace",
+                        &destination,
+                        "via",
+                        &route.via.to_string(),
+                        "dev",
+                        &route.interface,
+                        "proto",
+                        ROUTE_PROTOCOL,
+                    ])],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -284,7 +301,10 @@ impl<S: System> Backend for LinuxBackend<S> {
                 let path = format!("/etc/NetworkManager/conf.d/90-linkd-{interface}.conf");
                 let undo = Undo {
                     action: action.clone(),
-                    prior: format!("remove {path}"),
+                    steps: vec![
+                        command(&["rm", "-f", &path]),
+                        command(&["nmcli", "general", "reload", "conf"]),
+                    ],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -400,7 +420,7 @@ mod tests {
             .position(|e| e.starts_with("ip addr add"))
             .unwrap();
         assert!(journal < add);
-        assert!(backend.system.files[JOURNAL_PATH].contains("ip addr del 169.254."));
+        assert!(backend.system.files[JOURNAL_PATH].contains("ip\u{1f}addr\u{1f}del\u{1f}169.254."));
         assert!(
             backend.system.files["/etc/NetworkManager/conf.d/90-linkd-enx0a1b2c3d4e5f.conf"]
                 .contains("unmanaged-devices=interface-name:enx0a1b2c3d4e5f")
@@ -472,6 +492,6 @@ mod tests {
             assert!(events.iter().any(|e| e == expected), "missing {expected}");
         }
         assert!(outcome.applied.len() >= 3);
-        assert!(backend.system.files[JOURNAL_PATH].contains("ip_forward=0"));
+        assert!(backend.system.files[JOURNAL_PATH].contains("net.ipv4.ip_forward=0"));
     }
 }

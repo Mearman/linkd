@@ -1,15 +1,15 @@
 # Transport
 
-`linkd::runtime::Transport` moves signed frames in and out of named interfaces. The runtime and everything above it are tested with an in-memory transport; the real one is a platform-specific piece that has to be validated on a host with several real links.
+`linkd::runtime::Transport` moves signed frames in and out of named interfaces. `linkd::udp::UdpTransport` is the real one: IPv6 link-local multicast, one shared socket, and each received frame attributed to the interface named by the scope id of its source address, which `std` returns, so no `unsafe` and no per-interface binding is used. Interface indexes come from sysfs on Linux and from the `scopeid` on the inet6 line of `ifconfig` on macOS.
 
-## What it must do
+## What is tested
 
-A frame received on an interface must be attributed to that interface, because the node's neighbours are keyed by (interface, peer) and every directly cabled link carries a link-local address in the same 169.254.0.0/16 range, so a frame's source address does not identify the link. A hello must also reach every machine on a bridged segment, so it is sent to a link-scoped multicast or broadcast address, not to a known peer.
+The index parsers, including the real `ifconfig` format, and the attribution rules, on loopback without leaving the host. The runtime loop above it is tested with an in-memory cable.
 
-## The open design question
+## What is not shown
 
-Per-interface sockets need the socket bound to one interface. On Linux `SO_BINDTODEVICE` takes the interface name. On macOS the equivalent takes the interface index, and no safe standard-library call returns it; reading it from `ifconfig` output (the `scopeid` on the interface's inet6 line) works but is a parse of human-oriented output. The workspace forbids `unsafe`, so `if_nametoindex` is not an option without a documented exception.
+That two real hosts exchange frames through their kernels with the right interface attribution, on each operating system. A run needs two or more cabled hosts and configures real interfaces, so it needs the user's go. The check is: start `linkd` on each, and confirm each lists the other as a neighbour on the cabled interface and no other.
 
-## What settles it
+## The probe
 
-A run on a host with two or more cabled links: bind one socket per interface, send a hello on each, and check that each peer's frame is attributed to the interface it arrived on and that none leaks across. That run configures real interfaces and so needs the user's go.
+The daemon binary's probe reports a neighbour reachable while its interface has a peer present, at the interface's negotiated speed. It runs no throughput test, so link costs follow negotiated speed, not measured speed.

@@ -23,6 +23,7 @@ pub struct Send {
 /// A peer heard directly on an interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Neighbour {
+    up: bool,
     cost: u32,
     /// The peer's own address on this link, from its hello.
     address: Option<Ipv4Addr>,
@@ -73,8 +74,34 @@ impl Node {
         }
     }
 
+    /// Starts using an interface; adding one already known changes nothing.
     pub fn add_interface(&mut self, name: impl Into<String>) {
-        self.interfaces.push(name.into());
+        let name = name.into();
+        if !self.interfaces.contains(&name) {
+            self.interfaces.push(name);
+        }
+    }
+
+    /// The peers heard directly, as (interface, peer) pairs.
+    pub fn neighbours(&self) -> Vec<(String, String)> {
+        self.direct.keys().cloned().collect()
+    }
+
+    /// Records a measured state for a direct link and, when it changed, floods the new link-state.
+    /// Returns nothing to send when the state is unchanged or the peer is not a neighbour.
+    pub fn set_link(&mut self, interface: &str, peer: &str, up: bool, cost: u32) -> Vec<Send> {
+        let Some(neighbour) = self
+            .direct
+            .get_mut(&(interface.to_owned(), peer.to_owned()))
+        else {
+            return Vec::new();
+        };
+        if neighbour.up == up && neighbour.cost == cost {
+            return Vec::new();
+        }
+        neighbour.up = up;
+        neighbour.cost = cost;
+        self.advertise()
     }
 
     /// Records this machine's address on an interface, so hellos and adverts carry it.
@@ -113,7 +140,7 @@ impl Node {
             .iter()
             .map(|((_, peer), neighbour)| LinkAdvert {
                 peer: peer.clone(),
-                up: true,
+                up: neighbour.up,
                 cost: neighbour.cost,
             })
             .collect();
@@ -169,6 +196,7 @@ impl Node {
                 self.direct.insert(
                     key,
                     Neighbour {
+                        up: true,
                         cost: DEFAULT_COST,
                         address: hello.address,
                     },
@@ -278,6 +306,8 @@ impl Node {
         routes(&self.graph())
     }
 }
+
+pub mod daemon;
 
 #[cfg(test)]
 mod simulation;

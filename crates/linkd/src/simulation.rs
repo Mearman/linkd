@@ -1,0 +1,263 @@
+//! In-process networks of nodes: cables, and hubs that relay frames without running linkd.
+
+use super::*;
+use ed25519_dalek::SigningKey;
+use link_core::routing::{DirectLink, routes};
+use std::collections::VecDeque;
+
+const MAX_DELIVERIES: usize = 20_000;
+
+struct Net {
+    nodes: BTreeMap<String, Node>,
+    /// Each segment lists the (machine, interface) endpoints that hear one another.
+    segments: Vec<Vec<(String, String)>>,
+    queue: VecDeque<(String, String, Vec<u8>)>,
+    deliveries: usize,
+}
+
+fn key(machine: &str) -> SigningKey {
+    let mut seed = [0u8; 32];
+    for (i, b) in machine.bytes().enumerate() {
+        seed[i % 32] ^= b.wrapping_add(i as u8);
+    }
+    SigningKey::from_bytes(&seed)
+}
+
+impl Net {
+    fn new(machines: &[&str]) -> Self {
+        let pins: Vec<_> = machines
+            .iter()
+            .map(|m| (m.to_string(), key(m).verifying_key()))
+            .collect();
+        Net {
+            nodes: machines
+                .iter()
+                .map(|m| (m.to_string(), Node::new(*m, key(m), pins.clone())))
+                .collect(),
+            segments: Vec::new(),
+            queue: VecDeque::new(),
+            deliveries: 0,
+        }
+    }
+
+    /// Joins the machines on one segment: two make a cable, more make a hub that relays frames
+    /// at layer 2 and runs no linkd. Returns the segment index.
+    fn connect(&mut self, machines: &[&str]) -> usize {
+        let index = self.segments.len();
+        let mut endpoints = Vec::new();
+        for machine in machines {
+            let interface = format!("if{index}");
+            self.nodes
+                .get_mut(*machine)
+                .unwrap()
+                .add_interface(interface.clone());
+            endpoints.push((machine.to_string(), interface));
+        }
+        self.segments.push(endpoints);
+        index
+    }
+
+    fn send(&mut self, from: &str, sends: Vec<Send>) {
+        for s in sends {
+            // A frame sent out of an unplugged interface reaches no one.
+            let Some(segment) = self
+                .segments
+                .iter()
+                .find(|seg| seg.contains(&(from.to_owned(), s.interface.clone())))
+            else {
+                continue;
+            };
+            for (machine, interface) in segment {
+                if machine != from {
+                    self.queue
+                        .push_back((machine.clone(), interface.clone(), s.bytes.clone()));
+                }
+            }
+        }
+    }
+
+    /// Starts every node, then delivers frames until the network is quiet.
+    fn start(&mut self) {
+        let names: Vec<_> = self.nodes.keys().cloned().collect();
+        for name in names {
+            let hellos = self.nodes.get_mut(&name).unwrap().hellos();
+            self.send(&name, hellos);
+        }
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        while let Some((machine, interface, bytes)) = self.queue.pop_front() {
+            self.deliveries += 1;
+            assert!(
+                self.deliveries < MAX_DELIVERIES,
+                "flooding did not terminate"
+            );
+            let out = self
+                .nodes
+                .get_mut(&machine)
+                .unwrap()
+                .receive(&interface, &bytes);
+            self.send(&machine, out);
+        }
+    }
+
+    /// Unplugs a cable (a two-endpoint segment): both ends see the link go down.
+    fn unplug(&mut self, segment: usize) {
+        let endpoints = std::mem::take(&mut self.segments[segment]);
+        for (machine, interface) in &endpoints {
+            let out = self.nodes.get_mut(machine).unwrap().link_down(interface);
+            // The link is gone, so frames out of that interface reach no one.
+            let others: Vec<_> = out
+                .into_iter()
+                .filter(|s| &s.interface != interface)
+                .collect();
+            self.send(machine, others);
+        }
+        self.settle();
+    }
+
+    fn expect_everyone_agrees_with(&self, cabled: &[(&str, &str)], hubs: &[&[&str]]) {
+        let mut links: Vec<DirectLink> = cabled.iter().map(|(a, b)| link(a, b)).collect();
+        for hub in hubs {
+            for (i, a) in hub.iter().enumerate() {
+                for b in &hub[i + 1..] {
+                    links.push(link(a, b));
+                }
+            }
+        }
+        let expected = routes(&links);
+        for (name, node) in &self.nodes {
+            assert_eq!(
+                node.routing(),
+                expected,
+                "{name} disagrees with the real topology"
+            );
+        }
+    }
+}
+
+fn link(a: &str, b: &str) -> DirectLink {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    DirectLink {
+        name: format!("{a}-{b}"),
+        a: a.into(),
+        b: b.into(),
+        up: true,
+        cost: DEFAULT_COST,
+    }
+}
+
+fn cabled(machines: &[&str], cables: &[(&str, &str)]) -> Net {
+    let mut net = Net::new(machines);
+    for (a, b) in cables {
+        net.connect(&[a, b]);
+    }
+    net.start();
+    net
+}
+
+#[test]
+fn ring_converges_to_the_real_topology() {
+    let cables = [("A", "B"), ("B", "C"), ("C", "D"), ("D", "A")];
+    let net = cabled(&["A", "B", "C", "D"], &cables);
+    net.expect_everyone_agrees_with(&cables, &[]);
+    assert!(net.nodes["B"].routing().routes.iter().any(|r| r.to == "D"));
+}
+
+#[test]
+fn line_star_and_mesh_converge() {
+    let line = [("A", "B"), ("B", "C"), ("C", "D")];
+    cabled(&["A", "B", "C", "D"], &line).expect_everyone_agrees_with(&line, &[]);
+    let star = [("H", "A"), ("H", "B"), ("H", "C")];
+    cabled(&["H", "A", "B", "C"], &star).expect_everyone_agrees_with(&star, &[]);
+    let mesh = [
+        ("A", "B"),
+        ("A", "C"),
+        ("A", "D"),
+        ("B", "C"),
+        ("B", "D"),
+        ("C", "D"),
+    ];
+    let net = cabled(&["A", "B", "C", "D"], &mesh);
+    net.expect_everyone_agrees_with(&mesh, &[]);
+    assert!(net.nodes["A"].routing().routes.is_empty());
+}
+
+#[test]
+fn a_dropped_link_moves_routes_to_the_other_side_of_the_ring() {
+    let cables = [("A", "B"), ("B", "C"), ("C", "D"), ("D", "A")];
+    let mut net = cabled(&["A", "B", "C", "D"], &cables);
+    net.unplug(0);
+    net.expect_everyone_agrees_with(&cables[1..], &[]);
+    let b_to_d = net.nodes["B"].routing();
+    let route = b_to_d.routes.iter().find(|r| r.to == "D").unwrap();
+    assert_eq!(route.path, ["B", "C", "D"]);
+}
+
+#[test]
+fn a_partition_leaves_no_route_across_it() {
+    let line = [("A", "B"), ("B", "C"), ("C", "D")];
+    let mut net = cabled(&["A", "B", "C", "D"], &line);
+    net.unplug(1);
+    for node in net.nodes.values() {
+        assert!(node.routing().routes.iter().all(|r| {
+            let left = |m: &str| m == "A" || m == "B";
+            left(&r.from) == left(&r.to)
+        }));
+    }
+    assert!(net.nodes["A"].routing().routes.is_empty());
+}
+
+#[test]
+fn machines_on_a_relay_without_linkd_are_adjacent_and_need_no_forwarding() {
+    let mut net = Net::new(&["A", "B", "C"]);
+    net.connect(&["A", "B", "C"]);
+    net.start();
+    net.expect_everyone_agrees_with(&[], &[&["A", "B", "C"]]);
+    assert!(net.nodes["A"].routing().forwarders.is_empty());
+}
+
+#[test]
+fn a_hub_joins_a_routed_chain() {
+    let mut net = Net::new(&["A", "B", "C", "D"]);
+    net.connect(&["A", "B", "C"]);
+    net.connect(&["C", "D"]);
+    net.start();
+    net.expect_everyone_agrees_with(&[("C", "D")], &[&["A", "B", "C"]]);
+    assert!(net.nodes["A"].routing().forwarders.contains("C"));
+}
+
+#[test]
+fn frames_from_an_unpinned_or_tampered_sender_change_nothing() {
+    let mut net = cabled(&["A", "B"], &[("A", "B")]);
+    let before = net.nodes["A"].routing();
+    let outsider = SigningKey::from_bytes(&[9; 32]);
+    let forged = seal(
+        &Message::Advert(Advert {
+            machine: "Z".into(),
+            seq: 1,
+            links: vec![],
+        }),
+        &outsider,
+    );
+    assert!(
+        net.nodes
+            .get_mut("A")
+            .unwrap()
+            .receive("if0", &forged)
+            .is_empty()
+    );
+    let mut bytes = net.nodes["A"].adverts["B"].clone();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    assert!(
+        net.nodes
+            .get_mut("A")
+            .unwrap()
+            .receive("if0", &bytes)
+            .is_empty()
+    );
+    assert_eq!(net.nodes["A"].routing(), before);
+    assert!(net.nodes["A"].rejected.len() >= 2);
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/link-core", "crates/link-linux", "crates/link-proto", "crates/link-linux", "crates/link-macos"]
+members = ["crates/link-core", "crates/link-linux", "crates/link-proto", "crates/link-linux", "crates/link-macos", "crates/linkd"]
 
 [workspace.package]
 edition = "2024"

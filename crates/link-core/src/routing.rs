@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// A direct link between two machines, identified by machine id.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DirectLink {
+    /// Identifies this cable or segment among parallel links, for example the interface pair.
+    pub name: String,
     pub a: String,
     pub b: String,
     /// Usable only while the link is up and probed healthy.
@@ -32,6 +34,47 @@ pub struct Routing {
     pub routes: Vec<Route>,
     /// Machines that sit in the middle of at least one route and so need IP forwarding on.
     pub forwarders: BTreeSet<String>,
+}
+
+/// Parallel links between one pair of machines that should carry traffic together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub a: String,
+    pub b: String,
+    /// Names of the up links with the lowest cost for the pair, sorted; spread flows over these.
+    pub members: Vec<String>,
+}
+
+/// Groups up links by machine pair and keeps, for each pair with more than one link at its lowest
+/// cost, those equal-cost members. A pair with a single best link has no bundle, and slower
+/// parallel links stay out so they carry traffic only when the faster ones are down.
+pub fn bundles(links: &[DirectLink]) -> Vec<Bundle> {
+    let mut by_pair: BTreeMap<(&str, &str), Vec<&DirectLink>> = BTreeMap::new();
+    for link in links.iter().filter(|l| l.up) {
+        let pair = if link.a <= link.b {
+            (link.a.as_str(), link.b.as_str())
+        } else {
+            (link.b.as_str(), link.a.as_str())
+        };
+        by_pair.entry(pair).or_default().push(link);
+    }
+    by_pair
+        .into_iter()
+        .filter_map(|((a, b), group)| {
+            let best = group.iter().map(|l| l.cost).min()?;
+            let mut members: Vec<String> = group
+                .iter()
+                .filter(|l| l.cost == best)
+                .map(|l| l.name.clone())
+                .collect();
+            members.sort();
+            (members.len() > 1).then(|| Bundle {
+                a: a.into(),
+                b: b.into(),
+                members,
+            })
+        })
+        .collect()
 }
 
 /// Computes least-cost routes for every ordered pair that has no direct up link.
@@ -102,6 +145,7 @@ mod tests {
             .iter()
             .zip(up)
             .map(|((a, b), up)| DirectLink {
+                name: format!("{a}{b}"),
                 a: (*a).into(),
                 b: (*b).into(),
                 up,
@@ -156,6 +200,7 @@ mod tests {
         edges
             .iter()
             .map(|&(a, b, cost)| DirectLink {
+                name: format!("{a}{b}"),
                 a: a.into(),
                 b: b.into(),
                 up: true,
@@ -231,5 +276,50 @@ mod tests {
         a.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
         b.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
         assert_eq!(a, b);
+    }
+
+    fn named(name: &str, a: &str, b: &str, cost: u32, up: bool) -> DirectLink {
+        DirectLink {
+            name: name.into(),
+            a: a.into(),
+            b: b.into(),
+            up,
+            cost,
+        }
+    }
+
+    #[test]
+    fn two_equal_cables_between_a_pair_form_a_bundle_either_way_round() {
+        let b = bundles(&[
+            named("tb1", "A", "B", 1, true),
+            named("tb2", "B", "A", 1, true),
+        ]);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].members, ["tb1", "tb2"]);
+    }
+
+    #[test]
+    fn slower_parallel_link_stays_out_until_the_faster_ones_drop() {
+        let links = [
+            named("tb", "A", "B", 1, true),
+            named("lan", "A", "B", 50, true),
+        ];
+        assert!(bundles(&links).is_empty());
+        let one_down = [
+            named("tb1", "A", "B", 1, false),
+            named("tb2", "A", "B", 1, true),
+            named("lan", "A", "B", 50, true),
+        ];
+        assert!(bundles(&one_down).is_empty());
+    }
+
+    #[test]
+    fn lan_carries_the_pair_when_the_cable_is_down() {
+        let r = routes(&[
+            named("tb", "A", "B", 1, false),
+            named("lan-ab", "A", "B", 50, true),
+            named("lan-bc", "B", "C", 50, true),
+        ]);
+        assert_eq!(find(&r, "A", "C").unwrap().path, ["A", "B", "C"]);
     }
 }

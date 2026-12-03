@@ -13,6 +13,9 @@ pub enum Medium {
     Thunderbolt,
     /// A Mac's USB-C network function (NCM) seen from the other end.
     UsbNcm,
+    /// An existing LAN or Wi-Fi segment shared with the peer. Addresses belong to the network, so
+    /// the planner never configures it; it only offers the segment as a high-cost route.
+    Lan,
 }
 
 /// An IPv4 address with its prefix length.
@@ -57,6 +60,9 @@ pub struct Interface {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inventory {
     pub interfaces: Vec<Interface>,
+    /// Peer devices the backend can see on a port but that expose no network function, typically
+    /// because macOS is waiting for the user to approve the accessory.
+    pub blocked_accessories: Vec<String>,
 }
 
 /// A change a backend must apply.
@@ -73,6 +79,12 @@ pub enum Action {
 pub enum Diagnosis {
     NoPeer {
         interface: String,
+    },
+    /// A device is attached but blocked. macOS shows "Allow accessory to connect" on the desktop
+    /// and it cannot be answered from a daemon; the fix is the user's approval or the Privacy and
+    /// Security setting "Allow accessories to connect".
+    AccessoryBlocked {
+        device: String,
     },
     /// A USB link below the minimum useful speed, typically a plug that needs turning over.
     UsbDegraded {
@@ -93,9 +105,14 @@ pub const USB_MIN_SPEED_MBPS: u32 = 5_000;
 /// Plans changes for every direct-link interface in the inventory.
 pub fn plan(inventory: &Inventory) -> Plan {
     let mut plan = Plan::default();
+    for device in &inventory.blocked_accessories {
+        plan.diagnoses.push(Diagnosis::AccessoryBlocked {
+            device: device.clone(),
+        });
+    }
     for iface in &inventory.interfaces {
         let Some(medium) = iface.medium else { continue };
-        if iface.default_route {
+        if iface.default_route || medium == Medium::Lan {
             continue;
         }
         if iface.manager_owned {
@@ -148,6 +165,7 @@ mod tests {
     fn plan_one(iface: Interface) -> Plan {
         plan(&Inventory {
             interfaces: vec![iface],
+            ..Inventory::default()
         })
     }
 
@@ -209,6 +227,7 @@ mod tests {
         other.medium = None;
         let p = plan(&Inventory {
             interfaces: vec![routed, other],
+            ..Inventory::default()
         });
         assert_eq!(p, Plan::default());
     }
@@ -251,5 +270,26 @@ mod tests {
         assert!(p.actions.contains(&Action::MarkUnmanaged {
             interface: "enx1".into()
         }));
+    }
+
+    #[test]
+    fn lan_segment_is_never_configured() {
+        let mut i = link("en0", Medium::Lan);
+        i.manager_owned = true;
+        assert_eq!(plan_one(i), Plan::default());
+    }
+
+    #[test]
+    fn blocked_accessory_is_diagnosed() {
+        let p = plan(&Inventory {
+            blocked_accessories: vec!["Mac".into()],
+            ..Inventory::default()
+        });
+        assert_eq!(
+            p.diagnoses,
+            vec![Diagnosis::AccessoryBlocked {
+                device: "Mac".into()
+            }]
+        );
     }
 }

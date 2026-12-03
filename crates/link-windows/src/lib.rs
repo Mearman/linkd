@@ -43,6 +43,8 @@ struct Adapter {
     status: String,
     #[serde(rename = "LinkSpeed")]
     link_speed: String,
+    #[serde(rename = "PhysicalMediaType")]
+    physical_media: String,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,27 @@ fn medium(description: &str) -> Option<Medium> {
     } else {
         None
     }
+}
+
+/// Whether an adapter is a physical wired Ethernet one: 802.3 media, and not a virtual, VPN, tunnel
+/// or loopback adapter by name. Microsoft documents that NDIS 6 and later 802.3 miniports report
+/// the 802.3 physical medium, and that an emulated adapter may report Unspecified instead; whether
+/// every virtual adapter does is not settled, so the names are excluded as well.
+fn is_wired_ethernet(adapter: &Adapter) -> bool {
+    let d = adapter.description.to_lowercase();
+    adapter.physical_media == "802.3"
+        && ![
+            "virtual",
+            "vpn",
+            "tap",
+            "tunnel",
+            "loopback",
+            "vmware",
+            "hyper-v",
+            "wan miniport",
+        ]
+        .iter()
+        .any(|w| d.contains(w))
 }
 
 /// Mbit/s from a `LinkSpeed` string such as `"40 Gbps"` or `"480 Mbps"`.
@@ -183,7 +206,7 @@ impl<S: System> WindowsBackend<S> {
 impl<S: System> Backend for WindowsBackend<S> {
     fn inventory(&mut self) -> Result<Inventory, BackendError> {
         let adapters: Vec<Adapter> = self.query(
-            "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed",
+            "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType",
         )?;
         let addresses: Vec<AddressRow> = self.query(
             "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin",
@@ -200,10 +223,8 @@ impl<S: System> Backend for WindowsBackend<S> {
 
         let interfaces: Vec<Interface> = adapters
             .iter()
-            .map(|a| Interface {
-                medium: medium(&a.description),
-                carrier: a.status == "Up",
-                address: addresses.iter().find(|r| r.index == a.index).and_then(|r| {
+            .map(|a| {
+                let address = addresses.iter().find(|r| r.index == a.index).and_then(|r| {
                     let ip: Ipv4Addr = r.ip.parse().ok()?;
                     let source = if r.origin == "Manual" {
                         AddressSource::Manual
@@ -217,11 +238,25 @@ impl<S: System> Backend for WindowsBackend<S> {
                         },
                         source,
                     ))
-                }),
-                default_route: defaults.iter().any(|d| d.index == a.index),
-                speed_mbps: mbps(&a.link_speed),
-                manager_owned: false,
-                name: a.name.clone(),
+                });
+                let default_route = defaults.iter().any(|d| d.index == a.index);
+                let carrier = a.status == "Up";
+                // A wired adapter with a cable that holds no address of its own (an automatic
+                // private address is not one) and carries no default route is a direct-link
+                // candidate; one with a real address or the default route is on a LAN.
+                let free = carrier
+                    && !default_route
+                    && is_wired_ethernet(a)
+                    && address.is_none_or(|(a, _)| a.is_link_local());
+                Interface {
+                    medium: medium(&a.description).or(free.then_some(Medium::DirectEthernet)),
+                    carrier,
+                    address,
+                    default_route,
+                    speed_mbps: mbps(&a.link_speed),
+                    manager_owned: false,
+                    name: a.name.clone(),
+                }
             })
             .collect();
         let name_of = |index: u32| {
@@ -339,9 +374,9 @@ mod tests {
 
     // SYNTHETIC fixtures: the documented cmdlet properties, not a capture from a Windows host.
     const ADAPTERS: &str = r#"[
-      {"Name":"Ethernet","InterfaceDescription":"Intel(R) Ethernet Connection","ifIndex":5,"Status":"Up","LinkSpeed":"1 Gbps"},
-      {"Name":"Ethernet 3","InterfaceDescription":"Thunderbolt(TM) Networking","ifIndex":9,"Status":"Up","LinkSpeed":"40 Gbps"},
-      {"Name":"Ethernet 4","InterfaceDescription":"Microsoft USB NCM Adapter","ifIndex":12,"Status":"Up","LinkSpeed":"480 Mbps"}]"#;
+      {"Name":"Ethernet","InterfaceDescription":"Intel(R) Ethernet Connection","ifIndex":5,"Status":"Up","LinkSpeed":"1 Gbps","PhysicalMediaType":"802.3"},
+      {"Name":"Ethernet 3","InterfaceDescription":"Thunderbolt(TM) Networking","ifIndex":9,"Status":"Up","LinkSpeed":"40 Gbps","PhysicalMediaType":"802.3"},
+      {"Name":"Ethernet 4","InterfaceDescription":"Microsoft USB NCM Adapter","ifIndex":12,"Status":"Up","LinkSpeed":"480 Mbps","PhysicalMediaType":"802.3"}]"#;
     const ADDRESSES: &str =
         r#"[{"InterfaceIndex":5,"IPAddress":"10.0.0.7","PrefixLength":24,"PrefixOrigin":"Dhcp"}]"#;
     const DEFAULTS: &str =
@@ -357,6 +392,7 @@ mod tests {
         owned: String,
         ipif: String,
         addresses: String,
+        adapters_extra: String,
     }
 
     impl Fake {
@@ -381,8 +417,14 @@ mod tests {
         }
         fn run(&mut self, argv: &[&str]) -> Result<String, String> {
             let script = argv.last().copied().unwrap_or_default();
+            let adapters;
             let reply = if script.contains("Get-NetAdapter | Select-Object Name") {
-                ADAPTERS
+                adapters = format!(
+                    "{}{}]",
+                    &ADAPTERS[..ADAPTERS.rfind(']').unwrap()],
+                    self.adapters_extra
+                );
+                &adapters
             } else if script.contains("Get-NetIPAddress") {
                 &self.addresses
             } else if script.contains("-DestinationPrefix 0.0.0.0/0") {
@@ -474,5 +516,60 @@ mod tests {
     fn an_adapter_index_is_read_by_name() {
         assert_eq!(adapter_index(&mut Fake::new(), "Ethernet 3"), Ok(9));
         assert!(adapter_index(&mut Fake::new(), "it's").is_err());
+    }
+
+    // SYNTHETIC: an extra adapter beside the fixtures' three, Up, with the given description.
+    fn with_extra_adapter(description: &str, address_row: &str) -> Fake {
+        let mut fake = Fake::new();
+        fake.adapters_extra = format!(
+            r#",{{"Name":"Ethernet 5","InterfaceDescription":"{description}","ifIndex":20,"Status":"Up","LinkSpeed":"1 Gbps","PhysicalMediaType":"802.3"}}"#
+        );
+        if !address_row.is_empty() {
+            fake.addresses = format!("[{},{address_row}]", &ADDRESSES[1..ADDRESSES.len() - 1]);
+        }
+        fake
+    }
+
+    fn medium_of_extra(fake: Fake) -> Option<Medium> {
+        let inv = WindowsBackend::new(fake).inventory().unwrap();
+        inv.interfaces
+            .iter()
+            .find(|i| i.name == "Ethernet 5")
+            .unwrap()
+            .medium
+    }
+
+    const REAL_ADDRESS: &str = r#"{"InterfaceIndex":20,"IPAddress":"192.168.1.9","PrefixLength":24,"PrefixOrigin":"Dhcp"}"#;
+    const APIPA: &str = r#"{"InterfaceIndex":20,"IPAddress":"169.254.4.4","PrefixLength":16,"PrefixOrigin":"WellKnown"}"#;
+
+    #[test]
+    fn a_cabled_wired_adapter_with_no_real_address_is_a_direct_ethernet_link() {
+        let nic = "Realtek PCIe GbE Family Controller";
+        assert_eq!(
+            medium_of_extra(with_extra_adapter(nic, "")),
+            Some(Medium::DirectEthernet)
+        );
+        assert_eq!(
+            medium_of_extra(with_extra_adapter(nic, APIPA)),
+            Some(Medium::DirectEthernet),
+            "an automatic private address is not a real one"
+        );
+    }
+
+    #[test]
+    fn an_addressed_or_virtual_wired_adapter_is_left_alone() {
+        let nic = "Realtek PCIe GbE Family Controller";
+        assert_eq!(medium_of_extra(with_extra_adapter(nic, REAL_ADDRESS)), None);
+        for virtual_nic in [
+            "Hyper-V Virtual Ethernet Adapter",
+            "TAP-Windows Adapter V9",
+            "WAN Miniport (IP)",
+        ] {
+            assert_eq!(
+                medium_of_extra(with_extra_adapter(virtual_nic, "")),
+                None,
+                "{virtual_nic}"
+            );
+        }
     }
 }

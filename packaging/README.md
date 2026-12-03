@@ -13,3 +13,7 @@ A Scoop bucket needs a Windows build, and linkd has macOS and Linux backends onl
 ## What the package does not contain
 
 The per-machine configuration and the signing key seed. Create them with the Ansible role, not the package.
+
+## Homebrew without a separate tap
+
+`Formula/linkd.rb` lives in this repository, so it can be tapped by URL: `brew tap Mearman/linkd https://github.com/Mearman/linkd`, then `brew install linkd`. The release job's `formula` step generates it from `packaging/formula.sh` and the attached checksums, and commits it to the default branch. Until the first release there is no `Formula/linkd.rb`, and tapping finds no formula.

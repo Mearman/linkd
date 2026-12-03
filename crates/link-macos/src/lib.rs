@@ -133,7 +133,37 @@ fn connected_speed_mbps(profile: &Profile) -> Option<u32> {
         .max()
 }
 
-/// macOS backend. Only the Thunderbolt Bridge is a direct link here.
+/// The (hardware port, device) pairs in `networksetup -listallhardwareports` output.
+fn hardware_ports(text: &str) -> Vec<(String, String)> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let port = block
+                .lines()
+                .find_map(|l| l.strip_prefix("Hardware Port: "))?;
+            let device = block.lines().find_map(|l| l.strip_prefix("Device: "))?;
+            Some((port.to_owned(), device.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether a hardware port names a wired Ethernet adapter: Ethernet or LAN in its name, and not
+/// the Thunderbolt Bridge, one of the machine's own Thunderbolt ports, or a wireless or phone port.
+fn is_wired_ethernet_port(port: &str) -> bool {
+    let lower = port.to_lowercase();
+    let own_thunderbolt_port = port
+        .strip_prefix("Thunderbolt ")
+        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()));
+    (lower.contains("ethernet") || lower.contains("lan"))
+        && port != BRIDGE_PORT
+        && !own_thunderbolt_port
+        && !lower.contains("wi-fi")
+        && !lower.contains("bluetooth")
+        && !lower.contains("iphone")
+        && !lower.contains("bridge")
+}
+
+/// macOS backend: the Thunderbolt Bridge, and any wired Ethernet adapter with a cable, no address,
+/// no default route, which nothing is using.
 pub struct MacBackend<S: System> {
     system: S,
 }
@@ -165,22 +195,18 @@ impl<S: System> Backend for MacBackend<S> {
                     .find_map(|l| l.strip_prefix("Device: "))
                     .map(str::to_owned)
             });
-        let Some(bridge) = bridge else {
+        let candidates: Vec<(String, String)> = hardware_ports(&ports)
+            .into_iter()
+            .filter(|(port, _)| is_wired_ethernet_port(port))
+            .collect();
+        if bridge.is_none() && candidates.is_empty() {
             return Ok(Inventory::default());
-        };
+        }
         let route = self.run(&["route", "-n", "get", "default"])?;
         let default_interface = route
             .lines()
             .find_map(|l| l.trim().strip_prefix("interface: "))
             .map(str::to_owned);
-        let ifconfig = self.run(&["ifconfig", &bridge])?;
-        let info = self.run(&["networksetup", "-getinfo", BRIDGE_PORT])?;
-        let profile: Profile = serde_json::from_str(&self.run(&[
-            "system_profiler",
-            "SPThunderboltDataType",
-            "-json",
-        ])?)
-        .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
         // A Mac network function that the USB bus lists but that has produced no hardware port is
         // attached yet unusable, which is what an accessory waiting for approval looks like.
         let usb =
@@ -195,17 +221,23 @@ impl<S: System> Backend for MacBackend<S> {
         } else {
             Vec::new()
         };
-        let manual = info.starts_with("Manual Configuration");
         let forwarding = self
             .run(&["sysctl", "-n", "net.inet.ip.forwarding"])?
             .trim()
             == "1";
         let routes = owned_routes(&self.run(&["netstat", "-rn", "-f", "inet"])?);
-        Ok(Inventory {
-            blocked_accessories,
-            forwarding,
-            routes,
-            interfaces: vec![Interface {
+        let mut interfaces = Vec::new();
+        if let Some(bridge) = bridge {
+            let ifconfig = self.run(&["ifconfig", &bridge])?;
+            let info = self.run(&["networksetup", "-getinfo", BRIDGE_PORT])?;
+            let profile: Profile = serde_json::from_str(&self.run(&[
+                "system_profiler",
+                "SPThunderboltDataType",
+                "-json",
+            ])?)
+            .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
+            let manual = info.starts_with("Manual Configuration");
+            interfaces.push(Interface {
                 carrier: ifconfig.lines().any(|l| l.trim() == "status: active"),
                 address: ifconfig_address(&ifconfig).map(|a| {
                     (
@@ -222,7 +254,31 @@ impl<S: System> Backend for MacBackend<S> {
                 medium: Some(Medium::Thunderbolt),
                 manager_owned: false,
                 name: bridge,
-            }],
+            });
+        }
+        for (_, device) in candidates {
+            let ifconfig = self.run(&["ifconfig", &device])?;
+            let carrier = ifconfig.lines().any(|l| l.trim() == "status: active");
+            if carrier
+                && ifconfig_address(&ifconfig).is_none()
+                && default_interface.as_deref() != Some(device.as_str())
+            {
+                interfaces.push(Interface {
+                    carrier,
+                    address: None,
+                    default_route: false,
+                    speed_mbps: None,
+                    medium: Some(Medium::DirectEthernet),
+                    manager_owned: false,
+                    name: device,
+                });
+            }
+        }
+        Ok(Inventory {
+            blocked_accessories,
+            forwarding,
+            routes,
+            interfaces,
             ..Inventory::default()
         })
     }
@@ -230,12 +286,21 @@ impl<S: System> Backend for MacBackend<S> {
     fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
         match action {
             Action::AssignLinkLocal { interface } => {
-                if interface != "bridge0" {
-                    return Err(BackendError(format!(
-                        "{interface} is not the Thunderbolt Bridge, the only link this backend configures"
-                    )));
-                }
-                let info = self.run(&["networksetup", "-getinfo", BRIDGE_PORT])?;
+                let port = if interface == "bridge0" {
+                    BRIDGE_PORT.to_owned()
+                } else {
+                    let ports = self.run(&["networksetup", "-listallhardwareports"])?;
+                    hardware_ports(&ports)
+                        .into_iter()
+                        .find(|(name, device)| device == interface && is_wired_ethernet_port(name))
+                        .map(|(name, _)| name)
+                        .ok_or_else(|| {
+                            BackendError(format!(
+                                "{interface} is neither the Thunderbolt Bridge nor a wired Ethernet port"
+                            ))
+                        })?
+                };
+                let info = self.run(&["networksetup", "-getinfo", &port])?;
                 let steps = match info.lines().next() {
                     Some("DHCP Configuration") => Vec::new(),
                     Some("Manual Configuration") => {
@@ -249,12 +314,12 @@ impl<S: System> Backend for MacBackend<S> {
                             (Some(ip), Some(mask)) => vec![command(&[
                                 "networksetup",
                                 "-setmanual",
-                                BRIDGE_PORT,
+                                &port,
                                 ip,
                                 mask,
                                 field("Router:").unwrap_or(ip),
                             ])],
-                            _ => vec![command(&["networksetup", "-setv4off", BRIDGE_PORT])],
+                            _ => vec![command(&["networksetup", "-setv4off", &port])],
                         }
                     }
                     other => {
@@ -270,7 +335,7 @@ impl<S: System> Backend for MacBackend<S> {
                 self.journal(&undo)?;
                 // DHCP with no server falls back to a self-assigned link-local address, so two
                 // Macs need no agreed subnet.
-                self.run(&["networksetup", "-setdhcp", BRIDGE_PORT])?;
+                self.run(&["networksetup", "-setdhcp", &port])?;
                 Ok(undo)
             }
             Action::SetForwarding { enabled } => {
@@ -353,6 +418,7 @@ mod tests {
     const USB_EMPTY: &str = r#"{"SPUSBDataType":[]}"#;
 
     struct Fake {
+        adapters: std::collections::BTreeMap<String, String>,
         usb: String,
         ifconfig: String,
         getinfo: String,
@@ -362,6 +428,7 @@ mod tests {
     impl Fake {
         fn manual() -> Self {
             Fake {
+                adapters: std::collections::BTreeMap::new(),
                 usb: USB_EMPTY.into(),
                 ifconfig: IFCONFIG_MANUAL.into(),
                 getinfo: GETINFO_MANUAL.into(),
@@ -383,9 +450,13 @@ mod tests {
                 ["networksetup", "-listallhardwareports"] => Ok(PORTS.into()),
                 ["route", "-n", "get", "default"] => Ok(ROUTE.into()),
                 ["ifconfig", "bridge0"] => Ok(self.ifconfig.clone()),
-                ["networksetup", "-getinfo", "Thunderbolt Bridge"] => Ok(self.getinfo.clone()),
+                ["networksetup", "-getinfo", _] => Ok(self.getinfo.clone()),
+                ["ifconfig", device] if self.adapters.contains_key(*device) => {
+                    Ok(self.adapters[*device].clone())
+                }
                 ["system_profiler", "SPThunderboltDataType", "-json"] => Ok(PROFILE.into()),
                 ["system_profiler", "SPUSBDataType", "-json"] => Ok(self.usb.clone()),
+                ["ifconfig", _] => Ok(String::new()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
                 other => {
@@ -543,5 +614,101 @@ mod tests {
         fake.usb = USB_WITH_MAC.into();
         let inv = MacBackend::new(WithUsbPort(fake)).inventory().unwrap();
         assert!(inv.blocked_accessories.is_empty());
+    }
+
+    // SYNTHETIC `ifconfig` text for a wired adapter: the status and inet lines this backend reads.
+    const ACTIVE_NO_ADDRESS: &str = "en9: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 00:11:22:33:44:55\n\tstatus: active\n";
+    const ACTIVE_WITH_ADDRESS: &str = "en9: flags=8863<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\tstatus: active\n";
+    const INACTIVE: &str =
+        "en9: flags=8823<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\tstatus: inactive\n";
+
+    fn with_usb_lan(ifconfig: &str) -> MacBackend<PortsPlus> {
+        let mut fake = Fake::manual();
+        fake.adapters.insert("en9".into(), ifconfig.into());
+        MacBackend::new(PortsPlus(fake))
+    }
+
+    /// A fake whose hardware ports include a USB LAN adapter on en9 beside the usual ones.
+    struct PortsPlus(Fake);
+
+    impl System for PortsPlus {
+        fn read(&self, p: &str) -> Option<String> {
+            self.0.read(p)
+        }
+        fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+            self.0.write(p, c)
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            if argv == ["networksetup", "-listallhardwareports"] {
+                return Ok(format!(
+                    "{PORTS}\n\nHardware Port: USB 10/100/1000 LAN\nDevice: en9\nEthernet Address: 00:11:22:33:44:55\n"
+                ));
+            }
+            self.0.run(argv)
+        }
+    }
+
+    fn ethernet_names(inv: &Inventory) -> Vec<(String, Option<Medium>)> {
+        inv.interfaces
+            .iter()
+            .map(|i| (i.name.clone(), i.medium))
+            .collect()
+    }
+
+    #[test]
+    fn a_cabled_usb_lan_adapter_with_no_address_is_a_direct_ethernet_link() {
+        let inv = with_usb_lan(ACTIVE_NO_ADDRESS).inventory().unwrap();
+        assert!(ethernet_names(&inv).contains(&("en9".to_owned(), Some(Medium::DirectEthernet))));
+        let en9 = inv.interfaces.iter().find(|i| i.name == "en9").unwrap();
+        assert!(en9.carrier && en9.address.is_none() && !en9.default_route);
+    }
+
+    #[test]
+    fn an_addressed_or_uncabled_adapter_and_the_machines_own_uplink_are_left_alone() {
+        for text in [ACTIVE_WITH_ADDRESS, INACTIVE] {
+            let inv = with_usb_lan(text).inventory().unwrap();
+            assert!(inv.interfaces.iter().all(|i| i.name != "en9"), "{text}");
+        }
+        let inv = with_usb_lan(ACTIVE_NO_ADDRESS).inventory().unwrap();
+        assert!(
+            inv.interfaces.iter().all(|i| i.name != "en8"),
+            "en8 carries the default route"
+        );
+    }
+
+    #[test]
+    fn only_wired_ethernet_ports_are_candidates() {
+        for name in [
+            "USB 10/100/1000 LAN",
+            "Ethernet Adapter (en8)",
+            "Thunderbolt Ethernet Slot 1",
+        ] {
+            assert!(is_wired_ethernet_port(name), "{name}");
+        }
+        for name in [
+            "Wi-Fi",
+            "Thunderbolt Bridge",
+            "Thunderbolt 1",
+            "Bluetooth PAN",
+            "iPhone USB",
+        ] {
+            assert!(!is_wired_ethernet_port(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_free_adapter_is_set_to_dhcp_by_its_port_name_through_the_journal() {
+        let mut backend = with_usb_lan(ACTIVE_NO_ADDRESS);
+        let outcome = link_core::reconcile::reconcile(&mut backend).unwrap();
+        assert!(outcome.applied.iter().any(
+            |u| matches!(&u.action, Action::AssignLinkLocal { interface } if interface == "en9")
+        ));
+        let ran = &backend.system.0.ran;
+        let journal = ran.iter().position(|e| e.starts_with("journal")).unwrap();
+        let change = ran
+            .iter()
+            .position(|e| e == "networksetup -setdhcp USB 10/100/1000 LAN")
+            .unwrap();
+        assert!(journal < change);
     }
 }

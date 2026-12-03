@@ -61,6 +61,8 @@ fn start() -> Result<(), String> {
     let mut backend = link_macos::MacBackend::new(Host);
     #[cfg(target_os = "linux")]
     let mut backend = link_linux::LinuxBackend::new(Host, config.machine.clone());
+    #[cfg(windows)]
+    let mut backend = link_windows::WindowsBackend::new(Host);
 
     let inventory = backend.inventory().map_err(|e| e.0)?;
     let mut indexed = Vec::new();
@@ -74,6 +76,8 @@ fn start() -> Result<(), String> {
             .run(&["ifconfig", &interface.name])
             .ok()
             .and_then(|text| macos_index(&text));
+        #[cfg(windows)]
+        let index = link_windows::adapter_index(&mut Host.clone(), &interface.name).ok();
         let index = index.ok_or(format!("{}: no interface index", interface.name))?;
         indexed.push((interface.name.clone(), index));
         speeds.insert(

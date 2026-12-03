@@ -9,6 +9,7 @@ link-core = { version = "0.1.0", path = "../link-core" }
 link-host = { version = "0.1.0", path = "../link-host" }
 link-linux = { version = "0.1.0", path = "../link-linux" }
 link-macos = { version = "0.1.0", path = "../link-macos" }
+link-windows = { version = "0.1.0", path = "../link-windows" }
 
 [lints]
 workspace = true

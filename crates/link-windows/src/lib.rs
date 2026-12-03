@@ -1,0 +1,478 @@
+//! Windows backend: reads adapters, addresses and routes from PowerShell's NetTCPIP cmdlets as
+//! JSON, and applies planner actions through the same cmdlets.
+//!
+//! Every host interaction goes through [`System`], so parsing and apply logic are tested against
+//! fixtures. The fixtures are SYNTHETIC: they follow the documented shape of each cmdlet's
+//! properties and were not captured from a Windows host, so field names and value spellings are
+//! unverified until a real capture replaces them.
+
+use link_core::journal::{self, command};
+use link_core::reconcile::{Backend, BackendError, Undo};
+use link_core::system::System;
+use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
+use serde::Deserialize;
+use std::net::Ipv4Addr;
+
+/// Where applied changes are recorded, before they are made, so they can be reverted.
+pub const JOURNAL_PATH: &str = r"C:\ProgramData\linkd\journal";
+
+fn powershell(script: &str) -> Vec<String> {
+    command(&[
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ])
+}
+
+/// Wraps a pipeline so its result is always a JSON array, even for zero or one items.
+fn json_array(pipeline: &str) -> String {
+    format!("ConvertTo-Json -Compress -InputObject @({pipeline})")
+}
+
+#[derive(Deserialize)]
+struct Adapter {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "InterfaceDescription")]
+    description: String,
+    #[serde(rename = "ifIndex")]
+    index: u32,
+    #[serde(rename = "Status")]
+    status: String,
+    #[serde(rename = "LinkSpeed")]
+    link_speed: String,
+}
+
+#[derive(Deserialize)]
+struct AddressRow {
+    #[serde(rename = "InterfaceIndex")]
+    index: u32,
+    #[serde(rename = "IPAddress")]
+    ip: String,
+    #[serde(rename = "PrefixLength")]
+    prefix: u8,
+    #[serde(rename = "PrefixOrigin")]
+    origin: String,
+}
+
+#[derive(Deserialize)]
+struct RouteRow {
+    #[serde(rename = "DestinationPrefix")]
+    destination: String,
+    #[serde(rename = "NextHop")]
+    next_hop: String,
+    #[serde(rename = "InterfaceIndex")]
+    index: u32,
+}
+
+#[derive(Deserialize)]
+struct IpInterface {
+    #[serde(rename = "InterfaceIndex")]
+    index: u32,
+    #[serde(rename = "Forwarding")]
+    forwarding: String,
+}
+
+/// The medium of an adapter from its description, or `None` for an ordinary adapter.
+fn medium(description: &str) -> Option<Medium> {
+    let d = description.to_lowercase();
+    if d.contains("thunderbolt") {
+        Some(Medium::Thunderbolt)
+    } else if d.contains("usb") && (d.contains("ncm") || d.contains("remote ndis")) {
+        Some(Medium::UsbNcm)
+    } else {
+        None
+    }
+}
+
+/// Mbit/s from a `LinkSpeed` string such as `"40 Gbps"` or `"480 Mbps"`.
+fn mbps(link_speed: &str) -> Option<u32> {
+    let mut parts = link_speed.split_whitespace();
+    let value: f64 = parts.next()?.parse().ok()?;
+    let scale = match parts.next()? {
+        "Gbps" => 1000.0,
+        "Mbps" => 1.0,
+        "Kbps" => 0.001,
+        _ => return None,
+    };
+    // The product is a small non-negative speed, so the conversion cannot overflow.
+    Some((value * scale).round() as u32)
+}
+
+/// Rejects names that would break out of a single-quoted PowerShell string.
+fn quoted(name: &str) -> Result<String, BackendError> {
+    if name.contains(['\'', '`', '\n', '\u{1e}', '\u{1f}']) {
+        return Err(BackendError(format!(
+            "adapter name {name:?} cannot be quoted safely"
+        )));
+    }
+    Ok(format!("'{name}'"))
+}
+
+/// The interface index of an adapter by name.
+pub fn adapter_index(system: &mut impl System, name: &str) -> Result<u32, String> {
+    let script = json_array(&format!(
+        "Get-NetAdapter -Name {} | Select-Object ifIndex",
+        quoted(name).map_err(|e| e.0)?
+    ));
+    let text = system.run(&[
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ])?;
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(rename = "ifIndex")]
+        index: u32,
+    }
+    let rows: Vec<Row> = serde_json::from_str(&text).map_err(|e| format!("adapter index: {e}"))?;
+    rows.first()
+        .map(|r| r.index)
+        .ok_or_else(|| format!("{name}: no such adapter"))
+}
+
+pub struct WindowsBackend<S: System> {
+    system: S,
+}
+
+impl<S: System> WindowsBackend<S> {
+    pub fn new(system: S) -> Self {
+        Self { system }
+    }
+
+    fn query<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        pipeline: &str,
+    ) -> Result<Vec<T>, BackendError> {
+        let script = json_array(pipeline);
+        let text = self
+            .system
+            .run(&[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+            .map_err(BackendError)?;
+        serde_json::from_str(&text).map_err(|e| BackendError(format!("{pipeline}: {e}")))
+    }
+
+    fn change(&mut self, script: &str) -> Result<(), BackendError> {
+        self.system
+            .run(&[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .map(|_| ())
+            .map_err(BackendError)
+    }
+
+    fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
+        journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
+    }
+}
+
+impl<S: System> Backend for WindowsBackend<S> {
+    fn inventory(&mut self) -> Result<Inventory, BackendError> {
+        let adapters: Vec<Adapter> = self.query(
+            "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed",
+        )?;
+        let addresses: Vec<AddressRow> = self.query(
+            "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin",
+        )?;
+        let defaults: Vec<RouteRow> = self.query(
+            "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex",
+        )?;
+        let routes: Vec<RouteRow> = self.query(
+            "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.NextHop -like '169.254.*' } | Select-Object DestinationPrefix,NextHop,InterfaceIndex",
+        )?;
+        let ip_interfaces: Vec<IpInterface> = self.query(
+            "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding",
+        )?;
+
+        let interfaces: Vec<Interface> = adapters
+            .iter()
+            .map(|a| Interface {
+                medium: medium(&a.description),
+                carrier: a.status == "Up",
+                address: addresses.iter().find(|r| r.index == a.index).and_then(|r| {
+                    let ip: Ipv4Addr = r.ip.parse().ok()?;
+                    let source = if r.origin == "Manual" {
+                        AddressSource::Manual
+                    } else {
+                        AddressSource::Automatic
+                    };
+                    Some((
+                        Address {
+                            ip,
+                            prefix: r.prefix,
+                        },
+                        source,
+                    ))
+                }),
+                default_route: defaults.iter().any(|d| d.index == a.index),
+                speed_mbps: mbps(&a.link_speed),
+                manager_owned: false,
+                name: a.name.clone(),
+            })
+            .collect();
+        let name_of = |index: u32| {
+            adapters
+                .iter()
+                .find(|a| a.index == index)
+                .map(|a| a.name.clone())
+        };
+        let owned = routes
+            .iter()
+            .filter_map(|r| {
+                Some(RouteEntry {
+                    destination: r.destination.trim_end_matches("/32").parse().ok()?,
+                    via: r.next_hop.parse().ok()?,
+                    interface: name_of(r.index)?,
+                })
+            })
+            .collect();
+        let link_indexes: Vec<u32> = adapters
+            .iter()
+            .filter(|a| medium(&a.description).is_some())
+            .map(|a| a.index)
+            .collect();
+        let forwarding = !link_indexes.is_empty()
+            && link_indexes.iter().all(|i| {
+                ip_interfaces
+                    .iter()
+                    .any(|f| f.index == *i && f.forwarding == "Enabled")
+            });
+        Ok(Inventory {
+            interfaces,
+            forwarding,
+            routes: owned,
+            ..Inventory::default()
+        })
+    }
+
+    fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
+        match action {
+            Action::AssignLinkLocal { interface } => {
+                let alias = quoted(interface)?;
+                // DHCP with no server falls back to a self-assigned link-local address.
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: vec![powershell(&format!(
+                        "Set-NetIPInterface -InterfaceAlias {alias} -AddressFamily IPv4 -Dhcp Disabled"
+                    ))],
+                };
+                self.journal(&undo)?;
+                self.change(&format!(
+                    "Set-NetIPInterface -InterfaceAlias {alias} -AddressFamily IPv4 -Dhcp Enabled"
+                ))?;
+                Ok(undo)
+            }
+            Action::SetForwarding { enabled } => {
+                let (now, before) = if *enabled {
+                    ("Enabled", "Disabled")
+                } else {
+                    ("Disabled", "Enabled")
+                };
+                let each = "Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Thunderbolt|USB' } | Set-NetIPInterface -AddressFamily IPv4 -Forwarding";
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: vec![powershell(&format!("{each} {before}"))],
+                };
+                self.journal(&undo)?;
+                self.change(&format!("{each} {now}"))?;
+                Ok(undo)
+            }
+            Action::AddRoute(route) => {
+                let alias = quoted(&route.interface)?;
+                let prefix = format!("{}/32", route.destination);
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: vec![powershell(&format!(
+                        "Remove-NetRoute -DestinationPrefix {prefix} -InterfaceAlias {alias} -Confirm:$false"
+                    ))],
+                };
+                self.journal(&undo)?;
+                self.change(&format!(
+                    "New-NetRoute -DestinationPrefix {prefix} -NextHop {} -InterfaceAlias {alias} -PolicyStore ActiveStore",
+                    route.via
+                ))?;
+                Ok(undo)
+            }
+            Action::RemoveRoute(route) => {
+                let alias = quoted(&route.interface)?;
+                let prefix = format!("{}/32", route.destination);
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: vec![powershell(&format!(
+                        "New-NetRoute -DestinationPrefix {prefix} -NextHop {} -InterfaceAlias {alias} -PolicyStore ActiveStore",
+                        route.via
+                    ))],
+                };
+                self.journal(&undo)?;
+                self.change(&format!(
+                    "Remove-NetRoute -DestinationPrefix {prefix} -InterfaceAlias {alias} -Confirm:$false"
+                ))?;
+                Ok(undo)
+            }
+            Action::MarkUnmanaged { interface } => Err(BackendError(format!(
+                "Windows has no network manager to leave {interface} alone"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_core::DesiredRouting;
+    use link_core::reconcile::{reconcile, reconcile_routing};
+    use std::collections::BTreeMap;
+
+    // SYNTHETIC fixtures: the documented cmdlet properties, not a capture from a Windows host.
+    const ADAPTERS: &str = r#"[
+      {"Name":"Ethernet","InterfaceDescription":"Intel(R) Ethernet Connection","ifIndex":5,"Status":"Up","LinkSpeed":"1 Gbps"},
+      {"Name":"Ethernet 3","InterfaceDescription":"Thunderbolt(TM) Networking","ifIndex":9,"Status":"Up","LinkSpeed":"40 Gbps"},
+      {"Name":"Ethernet 4","InterfaceDescription":"Microsoft USB NCM Adapter","ifIndex":12,"Status":"Up","LinkSpeed":"480 Mbps"}]"#;
+    const ADDRESSES: &str =
+        r#"[{"InterfaceIndex":5,"IPAddress":"10.0.0.7","PrefixLength":24,"PrefixOrigin":"Dhcp"}]"#;
+    const DEFAULTS: &str =
+        r#"[{"DestinationPrefix":"0.0.0.0/0","NextHop":"10.0.0.1","InterfaceIndex":5}]"#;
+    const OWNED: &str =
+        r#"[{"DestinationPrefix":"169.254.9.9/32","NextHop":"169.254.1.1","InterfaceIndex":9}]"#;
+    const IPIF: &str = r#"[{"InterfaceIndex":9,"Forwarding":"Disabled"},{"InterfaceIndex":12,"Forwarding":"Disabled"}]"#;
+
+    #[derive(Default)]
+    struct Fake {
+        files: BTreeMap<String, String>,
+        ran: Vec<String>,
+        owned: String,
+        ipif: String,
+        addresses: String,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake {
+                owned: OWNED.into(),
+                ipif: IPIF.into(),
+                addresses: ADDRESSES.into(),
+                ..Fake::default()
+            }
+        }
+    }
+
+    impl System for Fake {
+        fn read(&self, path: &str) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+        fn write(&mut self, path: &str, contents: &str) -> Result<(), String> {
+            self.ran.push(format!("journal {path}"));
+            self.files.insert(path.into(), contents.into());
+            Ok(())
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            let script = argv.last().copied().unwrap_or_default();
+            let reply = if script.contains("Get-NetAdapter | Select-Object Name") {
+                ADAPTERS
+            } else if script.contains("Get-NetIPAddress") {
+                &self.addresses
+            } else if script.contains("-DestinationPrefix 0.0.0.0/0") {
+                DEFAULTS
+            } else if script.contains("-like '*/32'") {
+                &self.owned
+            } else if script.contains("Get-NetIPInterface") {
+                &self.ipif
+            } else if script.contains("Get-NetAdapter -Name") {
+                r#"[{"ifIndex":9}]"#
+            } else {
+                self.ran.push(script.to_owned());
+                return Ok(String::new());
+            };
+            Ok(reply.to_owned())
+        }
+    }
+
+    #[test]
+    fn adapters_are_classified_and_the_uplink_is_left_alone() {
+        let inv = WindowsBackend::new(Fake::new()).inventory().unwrap();
+        let by = |n: &str| inv.interfaces.iter().find(|i| i.name == n).unwrap();
+        assert_eq!(by("Ethernet 3").medium, Some(Medium::Thunderbolt));
+        assert_eq!(by("Ethernet 3").speed_mbps, Some(40_000));
+        assert_eq!(by("Ethernet 4").medium, Some(Medium::UsbNcm));
+        assert_eq!(by("Ethernet 4").speed_mbps, Some(480));
+        assert_eq!(by("Ethernet").medium, None);
+        assert!(by("Ethernet").default_route);
+        assert_eq!(inv.routes.len(), 1);
+        assert!(!inv.forwarding);
+    }
+
+    #[test]
+    fn unaddressed_link_adapters_are_set_to_dhcp_through_the_journal() {
+        let mut backend = WindowsBackend::new(Fake::new());
+        let outcome = reconcile(&mut backend).unwrap();
+        assert_eq!(outcome.applied.len(), 2, "one per link adapter");
+        let ran = &backend.system.ran;
+        let journal = ran.iter().position(|e| e.starts_with("journal")).unwrap();
+        let change = ran
+            .iter()
+            .position(|e| e.contains("-Dhcp Enabled"))
+            .unwrap();
+        assert!(journal < change);
+        assert!(
+            ran.iter()
+                .any(|e| e.contains("-InterfaceAlias 'Ethernet 3'"))
+        );
+    }
+
+    #[test]
+    fn a_relay_gets_forwarding_and_its_route_and_the_stale_route_is_removed() {
+        let mut backend = WindowsBackend::new(Fake::new());
+        let desired = DesiredRouting {
+            forwarding: true,
+            routes: vec![RouteEntry {
+                destination: Ipv4Addr::new(169, 254, 9, 3),
+                via: Ipv4Addr::new(169, 254, 1, 1),
+                interface: "Ethernet 3".into(),
+            }],
+        };
+        reconcile_routing(&mut backend, &desired).unwrap();
+        let ran = backend.system.ran.join("\n");
+        assert!(ran.contains("New-NetRoute -DestinationPrefix 169.254.9.3/32 -NextHop 169.254.1.1 -InterfaceAlias 'Ethernet 3'"));
+        assert!(ran.contains("Remove-NetRoute -DestinationPrefix 169.254.9.9/32"));
+        assert!(ran.contains("-Forwarding Enabled"));
+    }
+
+    #[test]
+    fn forwarding_is_on_only_when_every_link_adapter_forwards() {
+        let mut fake = Fake::new();
+        fake.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Enabled"}]"#.into();
+        assert!(WindowsBackend::new(fake).inventory().unwrap().forwarding);
+        let mut half = Fake::new();
+        half.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Disabled"}]"#.into();
+        assert!(!WindowsBackend::new(half).inventory().unwrap().forwarding);
+    }
+
+    #[test]
+    fn link_speeds_parse_and_names_that_break_quoting_are_refused() {
+        assert_eq!(mbps("40 Gbps"), Some(40_000));
+        assert_eq!(mbps("480 Mbps"), Some(480));
+        assert_eq!(mbps("unknown"), None);
+        assert!(quoted("it's").is_err());
+        assert_eq!(quoted("Ethernet 3").unwrap(), "'Ethernet 3'");
+    }
+
+    #[test]
+    fn an_adapter_index_is_read_by_name() {
+        assert_eq!(adapter_index(&mut Fake::new(), "Ethernet 3"), Ok(9));
+        assert!(adapter_index(&mut Fake::new(), "it's").is_err());
+    }
+}

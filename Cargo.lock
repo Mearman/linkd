@@ -225,6 +225,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-windows"
+version = "0.1.0"
+dependencies = [
+ "link-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "linkctl"
 version = "0.1.0"
 dependencies = [
@@ -232,6 +241,7 @@ dependencies = [
  "link-host",
  "link-linux",
  "link-macos",
+ "link-windows",
 ]
 
 [[package]]
@@ -244,6 +254,7 @@ dependencies = [
  "link-linux",
  "link-macos",
  "link-proto",
+ "link-windows",
  "serde",
  "serde_json",
 ]

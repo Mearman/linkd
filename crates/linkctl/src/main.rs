@@ -14,6 +14,11 @@ fn main() -> ExitCode {
         link_linux::LinuxBackend::new(Host, machine_id()),
         link_linux::JOURNAL_PATH,
     );
+    #[cfg(windows)]
+    let (mut backend, journal_path) = (
+        link_windows::WindowsBackend::new(Host),
+        link_windows::JOURNAL_PATH,
+    );
 
     match linkctl::run(&args, &mut backend, &mut host, journal_path) {
         Ok(out) => {

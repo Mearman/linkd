@@ -1,0 +1,148 @@
+//! The seam between the pure planner and an operating system.
+//!
+//! A backend implements [`Backend`]: it reads an [`Inventory`] and applies one [`Action`], returning
+//! the undo entry that restores the prior state. [`reconcile`] runs one read, plan and apply
+//! round; running it again on an unchanged system applies nothing.
+
+use crate::{Action, Diagnosis, Inventory, plan};
+
+/// What a backend can fail with; carries the backend's own message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendError(pub String);
+
+/// An operating-system backend.
+pub trait Backend {
+    /// Reads the current interfaces and attached accessories.
+    fn inventory(&mut self) -> Result<Inventory, BackendError>;
+
+    /// Applies one action and returns the entry that undoes it. The entry must be durable before
+    /// this returns, so a crash after the change can still be reverted.
+    fn apply(&mut self, action: &Action) -> Result<Undo, BackendError>;
+}
+
+/// A record of how to restore the state an [`Action`] replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undo {
+    pub action: Action,
+    /// Backend-defined description of the prior state, enough to restore it.
+    pub prior: String,
+}
+
+/// The result of one reconcile round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub applied: Vec<Undo>,
+    pub diagnoses: Vec<Diagnosis>,
+}
+
+/// Reads the system, plans, and applies each action in order. Stops at the first failure and
+/// returns it, so a partial round is never reported as complete. Actions applied before the
+/// failure stay applied; their undo entries are already durable in the backend (see
+/// [`Backend::apply`]), so they can still be reverted.
+pub fn reconcile(backend: &mut impl Backend) -> Result<Outcome, BackendError> {
+    let inventory = backend.inventory()?;
+    let plan = plan(&inventory);
+    let mut outcome = Outcome {
+        diagnoses: plan.diagnoses,
+        ..Outcome::default()
+    };
+    for action in &plan.actions {
+        outcome.applied.push(backend.apply(action)?);
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Address, AddressSource, Interface, Medium};
+    use std::net::Ipv4Addr;
+
+    /// Applies actions to an in-memory inventory the same way a real backend would change a host.
+    struct Fake {
+        inventory: Inventory,
+        fail_apply: bool,
+    }
+
+    impl Backend for Fake {
+        fn inventory(&mut self) -> Result<Inventory, BackendError> {
+            Ok(self.inventory.clone())
+        }
+
+        fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
+            if self.fail_apply {
+                return Err(BackendError("refused".into()));
+            }
+            match action {
+                Action::AssignLinkLocal { interface } => {
+                    let iface = self
+                        .inventory
+                        .interfaces
+                        .iter_mut()
+                        .find(|i| &i.name == interface)
+                        .ok_or_else(|| BackendError("unknown interface".into()))?;
+                    iface.address = Some((
+                        Address {
+                            ip: Ipv4Addr::new(169, 254, 1, 1),
+                            prefix: 16,
+                        },
+                        AddressSource::Automatic,
+                    ));
+                }
+                Action::MarkUnmanaged { interface } => {
+                    if let Some(i) = self
+                        .inventory
+                        .interfaces
+                        .iter_mut()
+                        .find(|i| &i.name == interface)
+                    {
+                        i.manager_owned = false;
+                    }
+                }
+            }
+            Ok(Undo {
+                action: action.clone(),
+                prior: "fake".into(),
+            })
+        }
+    }
+
+    fn bare_link() -> Interface {
+        Interface {
+            name: "bridge0".into(),
+            medium: Some(Medium::Thunderbolt),
+            carrier: true,
+            address: None,
+            default_route: false,
+            speed_mbps: None,
+            manager_owned: true,
+        }
+    }
+
+    #[test]
+    fn second_round_on_an_unchanged_system_applies_nothing() {
+        let mut fake = Fake {
+            inventory: Inventory {
+                interfaces: vec![bare_link()],
+                ..Inventory::default()
+            },
+            fail_apply: false,
+        };
+        let first = reconcile(&mut fake).unwrap();
+        assert_eq!(first.applied.len(), 2);
+        let second = reconcile(&mut fake).unwrap();
+        assert!(second.applied.is_empty());
+    }
+
+    #[test]
+    fn a_failed_apply_is_an_error_not_a_partial_success() {
+        let mut fake = Fake {
+            inventory: Inventory {
+                interfaces: vec![bare_link()],
+                ..Inventory::default()
+            },
+            fail_apply: true,
+        };
+        assert_eq!(reconcile(&mut fake), Err(BackendError("refused".into())));
+    }
+}

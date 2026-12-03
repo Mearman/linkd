@@ -3,6 +3,7 @@
 //! The planner maps an [`Inventory`] (what a backend observed) to a [`Plan`] (actions to apply and
 //! diagnoses to report). It performs no I/O, so every rule is testable from captured states.
 
+pub mod reconcile;
 pub mod routing;
 
 use std::net::Ipv4Addr;

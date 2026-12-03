@@ -1,14 +1,35 @@
 name: release
 
+# Every push to main is a release candidate. The version comes from the conventional commits since
+# the last v* tag (packaging/next-version.sh); a push with nothing to release stops after the first
+# job. A release is created, and its tag with it, only after every platform has built.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        run: echo "version=$(sh packaging/next-version.sh)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    if: needs.version.outputs.version != ''
     strategy:
       matrix:
         include:
@@ -26,7 +47,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "linkd-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $name = "linkd-v${{ needs.version.outputs.version }}-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/linkd.exe", "target/${{ matrix.target }}/release/linkctl.exe" $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
@@ -35,40 +56,55 @@ jobs:
       - name: Package
         if: runner.os != 'Windows'
         run: |
-          name="linkd-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="linkd-v${{ needs.version.outputs.version }}-${{ matrix.target }}"
           mkdir "$name"
           cp target/${{ matrix.target }}/release/linkd target/${{ matrix.target }}/release/linkctl "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: archive-${{ matrix.target }}
+          path: |
             linkd-*.tar.gz
             linkd-*.tar.gz.sha256
             linkd-*.zip
             linkd-*.zip.sha256
 
-  formula:
-    needs: build
+  release:
+    needs: [version, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release and its tag at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v${{ needs.version.outputs.version }}"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --generate-notes
+
+  manifests:
+    needs: [version, release]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
-      - name: Download checksums
+          ref: main
+      - name: Download the checksums the release published
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "$GITHUB_REF_NAME" --pattern '*.sha256' --dir sums
-      - name: Write the formula
-        run: sh packaging/formula.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" sums > Formula/linkd.rb
-      - name: Write the Scoop manifest
-        run: sh packaging/scoop.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" sums > bucket/linkd.json
-      - name: Commit the formula and manifest
+        run: gh release download "v${{ needs.version.outputs.version }}" --pattern '*.sha256' --dir sums
+      - name: Write the Homebrew formula and the Scoop manifest
+        run: |
+          tag="v${{ needs.version.outputs.version }}"
+          sh packaging/formula.sh "$tag" "$GITHUB_REPOSITORY" sums > Formula/linkd.rb
+          sh packaging/scoop.sh "$tag" "$GITHUB_REPOSITORY" sums > bucket/linkd.json
+      - name: Commit them
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/linkd.rb bucket/linkd.json
-          git commit -m "chore: package manifests for ${GITHUB_REF_NAME}"
+          git commit -m "chore: package manifests for v${{ needs.version.outputs.version }}"
           git push

@@ -111,12 +111,46 @@ pub fn bundles(links: &[DirectLink]) -> Vec<Bundle> {
         .collect()
 }
 
+/// Stable 64-bit FNV-1a, so every machine and every Rust version picks the same path.
+fn fnv1a(parts: &[&str]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for byte in part.bytes().chain([0xff]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    // The low bits of FNV-1a track only the input's low bits, so fold the high half in before the
+    // modulus picks a path.
+    hash ^ (hash >> 32)
+}
+
+/// Every least-cost path from the source to `node`, built from predecessor sets.
+fn shortest_paths<'a>(
+    node: &'a str,
+    source: &'a str,
+    preds: &BTreeMap<&'a str, Vec<&'a str>>,
+) -> Vec<Vec<&'a str>> {
+    if node == source {
+        return vec![vec![source]];
+    }
+    let mut paths = Vec::new();
+    for &pred in preds.get(node).map(Vec::as_slice).unwrap_or_default() {
+        for mut path in shortest_paths(pred, source, preds) {
+            path.push(node);
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 /// Computes least-cost routes for every ordered pair that has no direct up link.
 ///
 /// A direct up link is always used for its own pair, even when a relayed path is cheaper, so
-/// adjacent machines never depend on a third. Ties between equal-cost paths break the same way on
-/// every machine for the same graph, so all machines agree on the routes. Pairs with no path are
-/// omitted.
+/// adjacent machines never depend on a third. Where several paths cost the same, one is chosen by
+/// a stable hash of the source and destination over the sorted path set: every machine picks the
+/// same path for a pair, and different pairs spread over the relays without any coordination.
+/// Pairs with no path are omitted.
 pub fn routes(links: &[DirectLink]) -> Routing {
     let mut adjacency: BTreeMap<&str, BTreeMap<&str, u32>> = BTreeMap::new();
     for link in links {
@@ -135,27 +169,39 @@ pub fn routes(links: &[DirectLink]) -> Routing {
     }
     let mut result = Routing::default();
     for &from in adjacency.keys() {
-        let mut best: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut heap = BinaryHeap::from([Reverse((0u32, vec![from]))]);
-        while let Some(Reverse((cost, path))) = heap.pop() {
-            let node = path[path.len() - 1];
-            if best.contains_key(node) {
-                continue;
+        let mut dist: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut preds: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut heap = BinaryHeap::from([Reverse((0u32, from, from))]);
+        while let Some(Reverse((cost, node, via))) = heap.pop() {
+            match dist.get(node) {
+                Some(&settled) if settled < cost => continue,
+                Some(_) => {
+                    if node != from {
+                        preds.entry(node).or_default().push(via);
+                    }
+                    continue;
+                }
+                None => {}
             }
-            best.insert(node, path.clone());
+            dist.insert(node, cost);
+            if node != from {
+                preds.entry(node).or_default().push(via);
+            }
             for (&next, &step) in &adjacency[node] {
-                if !best.contains_key(next) {
-                    let mut extended = path.clone();
-                    extended.push(next);
-                    heap.push(Reverse((cost + step, extended)));
+                if !dist.contains_key(next) {
+                    heap.push(Reverse((cost + step, next, node)));
                 }
             }
         }
         for &to in adjacency.keys() {
-            if to == from || adjacency[from].contains_key(to) {
+            if to == from || adjacency[from].contains_key(to) || !dist.contains_key(to) {
                 continue;
             }
-            let Some(path) = best.get(to) else { continue };
+            let mut paths = shortest_paths(to, from, &preds);
+            paths.sort();
+            paths.dedup();
+            let pick = (fnv1a(&[from, to]) % paths.len() as u64) as usize;
+            let path = &paths[pick];
             result
                 .forwarders
                 .extend(path[1..path.len() - 1].iter().map(|s| s.to_string()));
@@ -193,22 +239,35 @@ mod tests {
     }
 
     #[test]
-    fn ring_routes_b_to_d_in_two_hops_with_a_tie_broken_deterministically() {
+    fn ring_routes_b_to_d_in_two_hops_through_a_neighbour_of_both() {
         let r = routes(&ring([true; 4]));
         let route = find(&r, "B", "D").expect("B reaches D");
-        assert_eq!(route.path, ["B", "A", "D"]);
-        assert_eq!(route.next_hop, "A");
-        assert_eq!(find(&r, "D", "B").unwrap().path, ["D", "A", "B"]);
+        assert!(route.path == ["B", "A", "D"] || route.path == ["B", "C", "D"]);
+        assert_eq!(route.next_hop, route.path[1]);
         assert!(find(&r, "A", "B").is_none(), "adjacent pairs need no route");
     }
 
     #[test]
-    fn tie_break_makes_the_smaller_ids_the_relays() {
-        let r = routes(&ring([true; 4]));
-        assert_eq!(
-            r.forwarders,
-            BTreeSet::from(["A".to_string(), "B".to_string()])
-        );
+    fn equal_cost_choice_is_the_same_whatever_the_link_order() {
+        let mut links = ring([true; 4]);
+        let forward = routes(&links);
+        links.reverse();
+        let mut a = forward.routes;
+        let mut b = routes(&links).routes;
+        a.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
+        b.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn equal_cost_pairs_spread_over_both_relays() {
+        let mut edges = Vec::new();
+        for leaf in ["L1", "L2", "L3", "L4", "L5", "L6"] {
+            edges.push(("R1", leaf, 1));
+            edges.push(("R2", leaf, 1));
+        }
+        let r = routes(&graph(&edges));
+        assert!(r.forwarders.contains("R1") && r.forwarders.contains("R2"));
     }
 
     #[test]

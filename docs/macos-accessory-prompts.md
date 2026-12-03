@@ -15,3 +15,7 @@ A capture, taken on a Mac while an accessory is waiting for approval and again a
 ## The detector in the macOS backend
 
 The backend lists a Mac network function (Apple vendor id, product ids 0x1902, 0x1903, 0x1905) found anywhere in `system_profiler SPUSBDataType -json` as a blocked accessory when no hardware port with USB in its name exists. This is a hypothesis built from the documented shape of that output and the Mac network ids; its fixtures are synthetic, not captured from a blocked accessory, and a capture as described above is what confirms or corrects it.
+
+## Status
+
+Verification against a real capture is deliberately deferred. The detector and its synthetic fixtures stay as they are until a capture exists; replacing the fixtures with the capture is the whole task.

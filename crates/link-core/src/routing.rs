@@ -1,9 +1,10 @@
-//! Pure multi-hop routing over the graph of direct links.
+//! Pure multi-hop routing over the graph of direct links, for any topology.
 //!
 //! Each machine advertises its direct links; [`routes`] turns the combined graph into the next hop
-//! for every non-adjacent machine, and names the machines that must forward traffic.
+//! for every machine that is not directly cabled, and names the machines that must forward traffic.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// A direct link between two machines, identified by machine id.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,6 +13,8 @@ pub struct DirectLink {
     pub b: String,
     /// Usable only while the link is up and probed healthy.
     pub up: bool,
+    /// Relative cost of crossing the link; lower is preferred (for example inverse speed).
+    pub cost: u32,
 }
 
 /// How `from` reaches `to`: the neighbour to send to first, and the full path including both ends.
@@ -31,42 +34,51 @@ pub struct Routing {
     pub forwarders: BTreeSet<String>,
 }
 
-/// Computes shortest-path routes for every ordered pair that has no direct up link.
+/// Computes least-cost routes for every ordered pair that has no direct up link.
 ///
-/// Ties break on the lexicographically smallest path, so every machine computes the same answer
-/// from the same graph. Pairs with no path are omitted.
+/// A direct up link is always used for its own pair, even when a relayed path is cheaper, so
+/// adjacent machines never depend on a third. Ties between equal-cost paths break the same way on
+/// every machine for the same graph, so all machines agree on the routes. Pairs with no path are
+/// omitted.
 pub fn routes(links: &[DirectLink]) -> Routing {
-    let mut adjacency: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut adjacency: BTreeMap<&str, BTreeMap<&str, u32>> = BTreeMap::new();
     for link in links {
         adjacency.entry(&link.a).or_default();
         adjacency.entry(&link.b).or_default();
         if link.up {
-            adjacency.entry(&link.a).or_default().insert(&link.b);
-            adjacency.entry(&link.b).or_default().insert(&link.a);
+            for (x, y) in [(&link.a, &link.b), (&link.b, &link.a)] {
+                let cost = adjacency
+                    .entry(x)
+                    .or_default()
+                    .entry(y)
+                    .or_insert(link.cost);
+                *cost = (*cost).min(link.cost);
+            }
         }
     }
     let mut result = Routing::default();
     for &from in adjacency.keys() {
-        let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
-        let mut seen: BTreeSet<&str> = BTreeSet::from([from]);
-        let mut queue = VecDeque::from([from]);
-        while let Some(node) = queue.pop_front() {
-            for &next in &adjacency[node] {
-                if seen.insert(next) {
-                    parent.insert(next, node);
-                    queue.push_back(next);
+        let mut best: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut heap = BinaryHeap::from([Reverse((0u32, vec![from]))]);
+        while let Some(Reverse((cost, path))) = heap.pop() {
+            let node = path[path.len() - 1];
+            if best.contains_key(node) {
+                continue;
+            }
+            best.insert(node, path.clone());
+            for (&next, &step) in &adjacency[node] {
+                if !best.contains_key(next) {
+                    let mut extended = path.clone();
+                    extended.push(next);
+                    heap.push(Reverse((cost + step, extended)));
                 }
             }
         }
         for &to in adjacency.keys() {
-            if to == from || adjacency[from].contains(to) || !parent.contains_key(to) {
+            if to == from || adjacency[from].contains_key(to) {
                 continue;
             }
-            let mut path = vec![to];
-            while let Some(&p) = parent.get(path[path.len() - 1]) {
-                path.push(p);
-            }
-            path.reverse();
+            let Some(path) = best.get(to) else { continue };
             result
                 .forwarders
                 .extend(path[1..path.len() - 1].iter().map(|s| s.to_string()));
@@ -74,7 +86,7 @@ pub fn routes(links: &[DirectLink]) -> Routing {
                 from: from.into(),
                 to: to.into(),
                 next_hop: path[1].into(),
-                path: path.into_iter().map(String::from).collect(),
+                path: path.iter().map(|s| s.to_string()).collect(),
             });
         }
     }
@@ -93,6 +105,7 @@ mod tests {
                 a: (*a).into(),
                 b: (*b).into(),
                 up,
+                cost: 1,
             })
             .collect()
     }
@@ -137,5 +150,86 @@ mod tests {
             r.routes.is_empty(),
             "the two pairs are each directly cabled"
         );
+    }
+
+    fn graph(edges: &[(&str, &str, u32)]) -> Vec<DirectLink> {
+        edges
+            .iter()
+            .map(|&(a, b, cost)| DirectLink {
+                a: a.into(),
+                b: b.into(),
+                up: true,
+                cost,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_relays_through_every_interior_machine() {
+        let r = routes(&graph(&[("A", "B", 1), ("B", "C", 1), ("C", "D", 1)]));
+        assert_eq!(find(&r, "A", "D").unwrap().path, ["A", "B", "C", "D"]);
+        assert_eq!(
+            r.forwarders,
+            BTreeSet::from(["B".to_string(), "C".to_string()])
+        );
+    }
+
+    #[test]
+    fn star_relays_only_through_the_hub() {
+        let r = routes(&graph(&[("H", "A", 1), ("H", "B", 1), ("H", "C", 1)]));
+        assert_eq!(find(&r, "A", "C").unwrap().path, ["A", "H", "C"]);
+        assert_eq!(r.forwarders, BTreeSet::from(["H".to_string()]));
+    }
+
+    #[test]
+    fn full_mesh_needs_no_routes_and_no_forwarding() {
+        let edges = [
+            ("A", "B", 1),
+            ("A", "C", 1),
+            ("A", "D", 1),
+            ("B", "C", 1),
+            ("B", "D", 1),
+            ("C", "D", 1),
+        ];
+        assert_eq!(routes(&graph(&edges)), Routing::default());
+    }
+
+    #[test]
+    fn tree_routes_across_the_branches() {
+        let r = routes(&graph(&[
+            ("R", "X", 1),
+            ("R", "Y", 1),
+            ("X", "P", 1),
+            ("Y", "Q", 1),
+        ]));
+        assert_eq!(find(&r, "P", "Q").unwrap().path, ["P", "X", "R", "Y", "Q"]);
+    }
+
+    #[test]
+    fn cheaper_relayed_path_beats_a_shorter_slow_one() {
+        let r = routes(&graph(&[
+            ("A", "B", 1),
+            ("B", "C", 1),
+            ("A", "D", 100),
+            ("D", "C", 100),
+        ]));
+        assert_eq!(find(&r, "A", "C").unwrap().path, ["A", "B", "C"]);
+        let slow_hops = routes(&graph(&[("A", "C", 100), ("A", "B", 1), ("B", "C", 1)]));
+        assert!(
+            find(&slow_hops, "A", "C").is_none(),
+            "a direct link is always used for its own pair"
+        );
+    }
+
+    #[test]
+    fn every_machine_computes_the_same_routes_whatever_the_link_order() {
+        let mut edges = graph(&[("A", "B", 1), ("B", "C", 1), ("C", "D", 1), ("D", "A", 1)]);
+        let forward = routes(&edges);
+        edges.reverse();
+        let mut a = forward.routes;
+        let mut b = routes(&edges).routes;
+        a.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
+        b.sort_by(|x, y| (&x.from, &x.to).cmp(&(&y.from, &y.to)));
+        assert_eq!(a, b);
     }
 }

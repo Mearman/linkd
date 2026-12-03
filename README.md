@@ -1,3 +1,24 @@
 # linkd
 
-A daemon that configures, troubleshoots and maintains direct Thunderbolt and USB links between machines. `link-core` holds the pure planner; backends and the daemon are planned in the same workspace.
+A daemon that configures, troubleshoots and maintains direct Thunderbolt, USB and LAN links between machines. Each machine runs `linkd`; peers find one another over IPv6 link-local multicast, exchange signed link-state, and every machine computes the same routes from the same graph, so a machine reaches another that is only cabled to a third.
+
+## Install
+
+```sh
+brew tap Mearman/linkd https://github.com/Mearman/linkd
+brew install linkd
+```
+
+The formula appears with the first tagged release. `linkd` changes network configuration, so run it as root (`sudo brew services start linkd`).
+
+## Commands
+
+`linkctl status` lists the direct links and their speed, `linkctl diagnose` explains what is wrong and what would be changed, `linkctl configure` proposes changes and `linkctl configure --apply` makes them, and `linkctl revert` undoes everything linkd changed, newest first.
+
+## Status
+
+The planner, routing for any topology, the signed peer protocol, the probe, the revert journal and the Linux and macOS backends are tested against fixtures and in-process simulations. Two real hosts exchanging frames, macOS accessory-blocked detection and the Windows backend have not been verified on real hardware, and the fixtures for them are synthetic. See `docs/`.
+
+## Licence
+
+MIT.

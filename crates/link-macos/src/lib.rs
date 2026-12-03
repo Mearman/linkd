@@ -336,7 +336,7 @@ mod tests {
 
     const PORTS: &str = "Hardware Port: Ethernet Adapter (en8)\nDevice: en8\nEthernet Address: aa:bb\n\nHardware Port: Thunderbolt Bridge\nDevice: bridge0\nEthernet Address: 02:00:00:00:00:00\n\nHardware Port: Thunderbolt 1\nDevice: en1\nEthernet Address: 36:ef\n";
     const ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 10.0.0.1\n  interface: en8\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n";
-    const IFCONFIG_MANUAL: &str = "bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 02:00:00:00:00:00\n\tinet6 fe80::14ad:1ae2:d5e:6c30%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 10.42.0.4 netmask 0xffffff00 broadcast 10.42.0.255\n\tmember: en1 flags=3<LEARNING,DISCOVER>\n\tstatus: active\n";
+    const IFCONFIG_MANUAL: &str = "bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 02:00:00:00:00:00\n\tinet6 fe80::1%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 10.42.0.4 netmask 0xffffff00 broadcast 10.42.0.255\n\tmember: en1 flags=3<LEARNING,DISCOVER>\n\tstatus: active\n";
     const GETINFO_MANUAL: &str =
         "Manual Configuration\nIP address: 10.42.0.4\nSubnet mask: 255.255.255.0\nRouter: (null)\n";
     const PROFILE: &str = r#"{"SPThunderboltDataType":[

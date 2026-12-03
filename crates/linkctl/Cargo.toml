@@ -10,6 +10,7 @@ link-host = { version = "0.1.0", path = "../link-host" }
 link-linux = { version = "0.1.0", path = "../link-linux" }
 link-macos = { version = "0.1.0", path = "../link-macos" }
 link-windows = { version = "0.1.0", path = "../link-windows" }
+serde_json = "1.0.154"
 
 [lints]
 workspace = true

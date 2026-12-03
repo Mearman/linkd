@@ -223,6 +223,7 @@ impl<S: System> Backend for MacBackend<S> {
                 manager_owned: false,
                 name: bridge,
             }],
+            ..Inventory::default()
         })
     }
 

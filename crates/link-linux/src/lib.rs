@@ -7,7 +7,9 @@
 use link_core::journal::{self, command};
 use link_core::reconcile::{Backend, BackendError, Undo};
 use link_core::system::System;
-use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
+use link_core::{
+    Action, Address, AddressSource, Interface, Inventory, Medium, RdmaPort, RouteEntry,
+};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
@@ -71,6 +73,8 @@ impl<S: System> LinuxBackend<S> {
             Some(Medium::UsbNcm)
         } else if uevent.lines().any(|l| l.starts_with("DRIVER=thunderbolt")) {
             Some(Medium::Thunderbolt)
+        } else if uevent.lines().any(|l| l == "DRIVER=mlx5_core") {
+            Some(Medium::DirectEthernet)
         } else {
             None
         }
@@ -84,9 +88,84 @@ impl<S: System> LinuxBackend<S> {
             .ok()
     }
 
+    /// The names in a directory, or none when it does not exist. A directory that exists but
+    /// cannot be listed is an error.
+    fn entries(&mut self, path: &str) -> Result<Vec<String>, BackendError> {
+        if self.system.run(&["test", "-d", path]).is_err() {
+            return Ok(Vec::new());
+        }
+        let listing = self.system.run(&["ls", path]).map_err(BackendError)?;
+        Ok(listing.lines().map(str::to_owned).collect())
+    }
+
+    /// Every RDMA port the kernel lists, with the RoCE v2 addresses each port's table holds.
+    fn rdma_ports(&mut self) -> Result<Vec<RdmaPort>, BackendError> {
+        let root = "/sys/class/infiniband";
+        let mut ports = Vec::new();
+        for device in self.entries(root)? {
+            let netdevs = self.entries(&format!("{root}/{device}/device/net"))?;
+            let Some(interface) = netdevs.first().cloned() else {
+                continue;
+            };
+            for number in self.entries(&format!("{root}/{device}/ports"))? {
+                let base = format!("{root}/{device}/ports/{number}");
+                let read = |name: &str| self.system.read(&format!("{base}/{name}"));
+                let state = read("state")
+                    .and_then(|t| t.split_once(": ").map(|(_, s)| s.trim().to_owned()))
+                    .ok_or_else(|| BackendError(format!("{base}/state is unreadable")))?;
+                let ethernet = read("link_layer").is_some_and(|t| t.trim() == "Ethernet");
+                let rate_gbps = read("rate")
+                    .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
+                    .map(|g| g.round() as u32);
+                let mut roce_v2_addresses = Vec::new();
+                for index in self.entries(&format!("{base}/gid_attrs/types"))? {
+                    let is_v2 = self
+                        .system
+                        .read(&format!("{base}/gid_attrs/types/{index}"))
+                        .is_some_and(|t| t.trim() == "RoCE v2");
+                    let gid = self.system.read(&format!("{base}/gids/{index}"));
+                    if let (true, Some(address)) = (is_v2, gid.and_then(|g| ipv4_from_gid(&g))) {
+                        roce_v2_addresses.push(address);
+                    }
+                }
+                ports.push(RdmaPort {
+                    device: device.clone(),
+                    port: number
+                        .parse()
+                        .map_err(|_| BackendError(format!("{base}: port number")))?,
+                    interface: interface.clone(),
+                    state,
+                    ethernet,
+                    rate_gbps,
+                    roce_v2_addresses,
+                });
+            }
+        }
+        Ok(ports)
+    }
+
     /// Records the change before it is made, so a crash after the change can still be reverted.
     fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
         journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
+    }
+}
+
+/// The IPv4 address in a GID of the IPv4-mapped form `0000:...:ffff:aabb:ccdd`, or `None` for any
+/// other GID (a link-local IPv6 one, for example).
+fn ipv4_from_gid(gid: &str) -> Option<Ipv4Addr> {
+    let groups: Vec<u16> = gid
+        .trim()
+        .split(':')
+        .map(|g| u16::from_str_radix(g, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match groups.as_slice() {
+        [0, 0, 0, 0, 0, 0xffff, high, low] => {
+            let [a, b] = high.to_be_bytes();
+            let [c, d] = low.to_be_bytes();
+            Some(Ipv4Addr::new(a, b, c, d))
+        }
+        _ => None,
     }
 }
 
@@ -188,8 +267,10 @@ impl<S: System> Backend for LinuxBackend<S> {
                 })
             })
             .collect();
+        let rdma = self.rdma_ports()?;
         Ok(Inventory {
             interfaces,
+            rdma,
             forwarding,
             routes,
             ..Inventory::default()
@@ -350,6 +431,7 @@ mod tests {
         nmcli: String,
         forwarding: String,
         owned_routes: String,
+        dirs: BTreeMap<String, String>,
     }
 
     impl Fake {
@@ -385,6 +467,18 @@ mod tests {
                 ["ip", "-j", "addr"] => Ok(self.ip_addr.clone()),
                 ["ip", "-j", "route", "show", "default"] => Ok(ROUTE.into()),
                 ["nmcli", "-t", "-f", "DEVICE,STATE", "device"] => Ok(self.nmcli.clone()),
+                ["test", "-d", path] => {
+                    if self.dirs.contains_key(*path) {
+                        Ok(String::new())
+                    } else {
+                        Err("no such directory".into())
+                    }
+                }
+                ["ls", path] => self
+                    .dirs
+                    .get(*path)
+                    .cloned()
+                    .ok_or_else(|| "no such directory".into()),
                 ["sysctl", "-n", "net.ipv4.ip_forward"] => Ok(self.forwarding.clone()),
                 ["ip", "-j", "route", "show", "proto", "99"] => Ok(self.owned_routes.clone()),
                 other => {
@@ -493,5 +587,111 @@ mod tests {
         }
         assert!(outcome.applied.len() >= 3);
         assert!(backend.system.files[JOURNAL_PATH].contains("net.ipv4.ip_forward=0"));
+    }
+
+    // SYNTHETIC: the sysfs layout the kernel's stable ABI documents for an RDMA port, with a
+    // RoCE v2 table entry holding the IPv4-mapped form of the interface address. Not captured.
+    fn connectx(address_gid: &str, state: &str) -> Fake {
+        let mut fake = Fake::spark("10000\n");
+        let base = "/sys/class/infiniband/rocep1s0f1";
+        for (dir, listing) in [
+            ("/sys/class/infiniband", "rocep1s0f1\n"),
+            (
+                "/sys/class/infiniband/rocep1s0f1/device/net",
+                "enp1s0f1np1\n",
+            ),
+            ("/sys/class/infiniband/rocep1s0f1/ports", "1\n"),
+            (
+                "/sys/class/infiniband/rocep1s0f1/ports/1/gid_attrs/types",
+                "0\n1\n",
+            ),
+        ] {
+            fake.dirs.insert(dir.into(), listing.into());
+        }
+        for (file, text) in [
+            ("ports/1/state", format!("{state}\n")),
+            ("ports/1/link_layer", "Ethernet\n".into()),
+            ("ports/1/rate", "200 Gb/sec (4X HDR)\n".into()),
+            ("ports/1/gid_attrs/types/0", "IB/RoCE v1\n".into()),
+            ("ports/1/gid_attrs/types/1", "RoCE v2\n".into()),
+            (
+                "ports/1/gids/0",
+                "fe80:0000:0000:0000:0000:0000:0000:0001\n".into(),
+            ),
+            ("ports/1/gids/1", format!("{address_gid}\n")),
+        ] {
+            fake.files.insert(format!("{base}/{file}"), text);
+        }
+        fake.files.insert(
+            "/sys/class/net/enp1s0f1np1/device/uevent".into(),
+            "DRIVER=mlx5_core\n".into(),
+        );
+        fake.ip_addr = r#"[{"ifname":"enp1s0f1np1","operstate":"UP","addr_info":[{"family":"inet","local":"169.254.7.7","prefixlen":16}]}]"#.into();
+        fake.nmcli = "enp1s0f1np1:unmanaged\n".into();
+        fake
+    }
+
+    #[test]
+    fn a_connectx_port_is_classified_and_its_rdma_state_read() {
+        let mut backend = LinuxBackend::new(
+            connectx("0000:0000:0000:0000:0000:ffff:a9fe:0707", "4: ACTIVE"),
+            "spark",
+        );
+        let inventory = backend.inventory().unwrap();
+        assert_eq!(inventory.interfaces[0].medium, Some(Medium::DirectEthernet));
+        let port = &inventory.rdma[0];
+        assert_eq!((port.device.as_str(), port.port), ("rocep1s0f1", 1));
+        assert_eq!(port.interface, "enp1s0f1np1");
+        assert_eq!(port.state, "ACTIVE");
+        assert!(port.ethernet);
+        assert_eq!(port.rate_gbps, Some(200));
+        assert_eq!(port.roce_v2_addresses, vec![Ipv4Addr::new(169, 254, 7, 7)]);
+        assert!(link_core::plan(&inventory).diagnoses.is_empty());
+    }
+
+    #[test]
+    fn an_active_port_whose_v2_entry_has_another_address_is_diagnosed() {
+        let mut backend = LinuxBackend::new(
+            connectx("0000:0000:0000:0000:0000:ffff:0a00:0001", "4: ACTIVE"),
+            "spark",
+        );
+        let inventory = backend.inventory().unwrap();
+        assert!(matches!(
+            link_core::plan(&inventory).diagnoses[0],
+            link_core::Diagnosis::RdmaAddressMissing { .. }
+        ));
+    }
+
+    #[test]
+    fn a_port_still_initialising_is_diagnosed_and_a_host_without_rdma_reports_none() {
+        let mut backend = LinuxBackend::new(
+            connectx("0000:0000:0000:0000:0000:ffff:a9fe:0707", "2: INIT"),
+            "spark",
+        );
+        let inventory = backend.inventory().unwrap();
+        assert!(matches!(
+            link_core::plan(&inventory).diagnoses[0],
+            link_core::Diagnosis::RdmaPortNotActive { .. }
+        ));
+        assert!(
+            LinuxBackend::new(Fake::spark("10000\n"), "spark")
+                .inventory()
+                .unwrap()
+                .rdma
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gids_convert_only_when_ipv4_mapped() {
+        assert_eq!(
+            ipv4_from_gid("0000:0000:0000:0000:0000:ffff:c0a8:640b"),
+            Some(Ipv4Addr::new(192, 168, 100, 11))
+        );
+        assert_eq!(
+            ipv4_from_gid("fe80:0000:0000:0000:0000:0000:0000:0001"),
+            None
+        );
+        assert_eq!(ipv4_from_gid("not a gid"), None);
     }
 }

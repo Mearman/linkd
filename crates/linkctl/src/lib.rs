@@ -9,7 +9,70 @@ use link_core::system::System;
 use link_core::{Action, Diagnosis, Inventory, plan};
 use std::fmt::Write as _;
 
-const USAGE: &str = "usage: linkctl <status|diagnose|configure [--apply]|revert>";
+const USAGE: &str = "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert>";
+
+/// The links as JSON, for launchers and tools that read it instead of parsing text.
+fn status_json(inventory: &Inventory) -> String {
+    let interfaces: Vec<serde_json::Value> = inventory
+        .interfaces
+        .iter()
+        .map(|i| {
+            let rdma: Vec<serde_json::Value> = inventory
+                .rdma
+                .iter()
+                .filter(|p| p.interface == i.name)
+                .map(|p| {
+                    serde_json::json!({
+                        "device": p.device,
+                        "port": p.port,
+                        "state": p.state,
+                        "ethernet": p.ethernet,
+                        "rate_gbps": p.rate_gbps,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": i.name,
+                "medium": i.medium.map(|m| format!("{m:?}")),
+                "peer_present": i.carrier,
+                "address": i.address.map(|(a, _)| format!("{}/{}", a.ip, a.prefix)),
+                "speed_mbps": i.speed_mbps,
+                "rdma": rdma,
+            })
+        })
+        .collect();
+    serde_json::json!({ "interfaces": interfaces, "blocked_accessories": inventory.blocked_accessories })
+        .to_string()
+}
+
+/// NCCL settings for the active RDMA ports that have an address, in `nccl.conf` syntax. It names
+/// the interfaces and devices to use and sets nothing else: choosing the rest is the launcher's.
+fn nccl_config(inventory: &Inventory) -> String {
+    let active: Vec<_> = inventory
+        .rdma
+        .iter()
+        .filter(|p| p.state == "ACTIVE")
+        .filter(|p| {
+            inventory
+                .interfaces
+                .iter()
+                .any(|i| i.name == p.interface && i.address.is_some())
+        })
+        .collect();
+    if active.is_empty() {
+        return String::new();
+    }
+    let interfaces: Vec<&str> = active.iter().map(|p| p.interface.as_str()).collect();
+    let hcas: Vec<String> = active
+        .iter()
+        .map(|p| format!("{}:{}", p.device, p.port))
+        .collect();
+    format!(
+        "NCCL_SOCKET_IFNAME=={}\nNCCL_IB_HCA=={}\n",
+        interfaces.join(","),
+        hcas.join(",")
+    )
+}
 
 fn describe(inventory: &Inventory) -> String {
     let mut out = String::new();
@@ -45,6 +108,16 @@ fn diagnosis_text(d: &Diagnosis) -> String {
         } => format!(
             "{interface}: trained at {speed_mbps} Mbit/s, so only the USB 2 pair is in use; turn the plug over"
         ),
+        Diagnosis::RdmaPortNotActive {
+            device,
+            interface,
+            state,
+        } => format!(
+            "{interface}: RDMA device {device} is {state}, not ACTIVE; check the cable and the peer's port"
+        ),
+        Diagnosis::RdmaAddressMissing { device, interface } => format!(
+            "{interface}: RDMA device {device} has no RoCE v2 entry for the interface address"
+        ),
         Diagnosis::AccessoryBlocked { device } => format!(
             "{device}: blocked; approve it in the accessory prompt or in Privacy and Security"
         ),
@@ -69,6 +142,15 @@ pub fn run(
         .as_slice()
     {
         ["status"] => Ok(describe(&backend.inventory().map_err(|e| e.0)?)),
+        ["status", "--json"] => Ok(status_json(&backend.inventory().map_err(|e| e.0)?) + "\n"),
+        ["nccl"] => {
+            let config = nccl_config(&backend.inventory().map_err(|e| e.0)?);
+            if config.is_empty() {
+                Err("no active RDMA port with an address".to_owned())
+            } else {
+                Ok(config)
+            }
+        }
         ["diagnose"] => {
             let plan = plan(&backend.inventory().map_err(|e| e.0)?);
             let mut out = String::new();
@@ -250,5 +332,78 @@ mod tests {
         let mut sys = Sys::default();
         let out = run(&args(&["diagnose"]), &mut backend, &mut sys, "/j").unwrap();
         assert!(out.contains("turn the plug over") && out.contains("approve it"));
+    }
+
+    fn with_rdma(state: &str) -> Fake {
+        let mut backend = unaddressed();
+        backend.inventory.interfaces[0].name = "enp1s0f1np1".into();
+        backend.inventory.interfaces[0].address = Some((
+            Address {
+                ip: Ipv4Addr::new(169, 254, 7, 7),
+                prefix: 16,
+            },
+            AddressSource::Automatic,
+        ));
+        backend.inventory.rdma = vec![link_core::RdmaPort {
+            device: "rocep1s0f1".into(),
+            port: 1,
+            interface: "enp1s0f1np1".into(),
+            state: state.into(),
+            ethernet: true,
+            rate_gbps: Some(200),
+            roce_v2_addresses: vec![Ipv4Addr::new(169, 254, 7, 7)],
+        }];
+        backend
+    }
+
+    #[test]
+    fn json_status_lists_each_link_with_its_rdma_port() {
+        let mut backend = with_rdma("ACTIVE");
+        let out = run(
+            &args(&["status", "--json"]),
+            &mut backend,
+            &mut Sys::default(),
+            "/j",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let link = &value["interfaces"][0];
+        assert_eq!(link["name"], "enp1s0f1np1");
+        assert_eq!(link["address"], "169.254.7.7/16");
+        assert_eq!(link["rdma"][0]["device"], "rocep1s0f1");
+        assert_eq!(link["rdma"][0]["rate_gbps"], 200);
+    }
+
+    #[test]
+    fn nccl_output_names_only_active_addressed_rdma_ports() {
+        let out = run(
+            &args(&["nccl"]),
+            &mut with_rdma("ACTIVE"),
+            &mut Sys::default(),
+            "/j",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "NCCL_SOCKET_IFNAME==enp1s0f1np1\nNCCL_IB_HCA==rocep1s0f1:1\n"
+        );
+        assert!(
+            run(
+                &args(&["nccl"]),
+                &mut with_rdma("INIT"),
+                &mut Sys::default(),
+                "/j"
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &args(&["nccl"]),
+                &mut unaddressed(),
+                &mut Sys::default(),
+                "/j"
+            )
+            .is_err()
+        );
     }
 }

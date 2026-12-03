@@ -20,6 +20,24 @@ pub enum Medium {
     /// An existing LAN or Wi-Fi segment shared with the peer. Addresses belong to the network, so
     /// the planner never configures it; it only offers the segment as a high-cost route.
     Lan,
+    /// A cable straight between two Ethernet NICs, such as the QSFP link between two DGX Sparks.
+    DirectEthernet,
+}
+
+/// The state of one RDMA port, as the kernel reports it for an RDMA-capable NIC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RdmaPort {
+    pub device: String,
+    pub port: u32,
+    /// The network interface the port sits on.
+    pub interface: String,
+    /// The kernel's logical port state, such as `ACTIVE` or `DOWN`.
+    pub state: String,
+    /// Whether the port carries Ethernet (RoCE) rather than InfiniBand.
+    pub ethernet: bool,
+    pub rate_gbps: Option<u32>,
+    /// IPv4 addresses that have a RoCE v2 entry in the port's address table.
+    pub roce_v2_addresses: Vec<Ipv4Addr>,
 }
 
 /// An IPv4 address with its prefix length.
@@ -81,6 +99,8 @@ pub struct DesiredRouting {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inventory {
     pub interfaces: Vec<Interface>,
+    /// RDMA ports the host reports, empty on a host with no RDMA-capable NIC.
+    pub rdma: Vec<RdmaPort>,
     /// Whether the host currently forwards IP traffic between interfaces.
     pub forwarding: bool,
     /// The routes linkd owns on the host; routes it did not install are never listed.
@@ -148,6 +168,18 @@ pub enum Diagnosis {
         interface: String,
         speed_mbps: u32,
     },
+    /// An RDMA port whose link is present but whose logical state is not `ACTIVE`.
+    RdmaPortNotActive {
+        device: String,
+        interface: String,
+        state: String,
+    },
+    /// An active RoCE port with no RoCE v2 entry for the interface's address, so RDMA traffic
+    /// has no address to use.
+    RdmaAddressMissing {
+        device: String,
+        interface: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,6 +194,33 @@ pub const USB_MIN_SPEED_MBPS: u32 = 5_000;
 /// Plans changes for every direct-link interface in the inventory.
 pub fn plan(inventory: &Inventory) -> Plan {
     let mut plan = Plan::default();
+    for port in &inventory.rdma {
+        let Some(iface) = inventory
+            .interfaces
+            .iter()
+            .find(|i| i.name == port.interface)
+        else {
+            continue;
+        };
+        if !iface.carrier {
+            continue;
+        }
+        if port.state != "ACTIVE" {
+            plan.diagnoses.push(Diagnosis::RdmaPortNotActive {
+                device: port.device.clone(),
+                interface: port.interface.clone(),
+                state: port.state.clone(),
+            });
+        } else if port.ethernet
+            && let Some((address, _)) = iface.address
+            && !port.roce_v2_addresses.contains(&address.ip)
+        {
+            plan.diagnoses.push(Diagnosis::RdmaAddressMissing {
+                device: port.device.clone(),
+                interface: port.interface.clone(),
+            });
+        }
+    }
     for device in &inventory.blocked_accessories {
         plan.diagnoses.push(Diagnosis::AccessoryBlocked {
             device: device.clone(),
@@ -348,5 +407,69 @@ mod tests {
                 device: "Mac".into()
             }]
         );
+    }
+
+    fn rdma_inventory(state: &str, carrier: bool, addresses: Vec<Ipv4Addr>) -> Inventory {
+        let mut iface = link("enp1s0f1np1", Medium::DirectEthernet);
+        iface.carrier = carrier;
+        iface.address = Some((
+            Address {
+                ip: Ipv4Addr::new(169, 254, 7, 7),
+                prefix: 16,
+            },
+            AddressSource::Automatic,
+        ));
+        Inventory {
+            interfaces: vec![iface],
+            rdma: vec![RdmaPort {
+                device: "rocep1s0f1".into(),
+                port: 1,
+                interface: "enp1s0f1np1".into(),
+                state: state.into(),
+                ethernet: true,
+                rate_gbps: Some(200),
+                roce_v2_addresses: addresses,
+            }],
+            ..Inventory::default()
+        }
+    }
+
+    #[test]
+    fn an_active_rdma_port_with_the_interface_address_has_nothing_to_report() {
+        let inv = rdma_inventory("ACTIVE", true, vec![Ipv4Addr::new(169, 254, 7, 7)]);
+        assert!(plan(&inv).diagnoses.is_empty());
+    }
+
+    #[test]
+    fn an_rdma_port_that_is_not_active_while_the_cable_is_present_is_diagnosed() {
+        let inv = rdma_inventory("INIT", true, vec![]);
+        assert_eq!(
+            plan(&inv).diagnoses,
+            vec![Diagnosis::RdmaPortNotActive {
+                device: "rocep1s0f1".into(),
+                interface: "enp1s0f1np1".into(),
+                state: "INIT".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_active_roce_port_without_a_v2_entry_for_the_address_is_diagnosed() {
+        let inv = rdma_inventory("ACTIVE", true, vec![Ipv4Addr::new(10, 0, 0, 1)]);
+        assert_eq!(
+            plan(&inv).diagnoses,
+            vec![Diagnosis::RdmaAddressMissing {
+                device: "rocep1s0f1".into(),
+                interface: "enp1s0f1np1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn no_cable_means_no_rdma_diagnosis_only_the_no_peer_one() {
+        let inv = rdma_inventory("DOWN", false, vec![]);
+        let diagnoses = plan(&inv).diagnoses;
+        assert_eq!(diagnoses.len(), 1);
+        assert!(matches!(diagnoses[0], Diagnosis::NoPeer { .. }));
     }
 }

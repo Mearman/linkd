@@ -9,7 +9,14 @@ brew tap Mearman/linkd https://github.com/Mearman/linkd
 brew install linkd
 ```
 
-The formula appears with the first tagged release. `linkd` changes network configuration, so run it as root (`sudo brew services start linkd`).
+On Windows:
+
+```powershell
+scoop bucket add linkd https://github.com/Mearman/linkd
+scoop install linkd/linkd
+```
+
+The formula and the Scoop manifest are written by the release workflow, so they appear with the first tagged release. `linkd` changes network configuration, so run it as root or Administrator (`sudo brew services start linkd` on macOS and Linux).
 
 ## Commands
 

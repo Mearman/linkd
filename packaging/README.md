@@ -8,7 +8,7 @@ A formula in a tap repository (`homebrew-<name>`) points at those archives, one 
 
 ## Scoop
 
-A Scoop bucket needs a Windows build, and linkd has macOS and Linux backends only, so there is no Scoop package until a Windows backend exists.
+`bucket/linkd.json` lives in this repository, which Scoop accepts as a bucket: `scoop bucket add linkd https://github.com/Mearman/linkd`. The release job builds `x86_64-pc-windows-msvc`, zips the binaries and writes the manifest from `packaging/scoop.sh`. The Windows backend compiles for that target but has only run against synthetic fixtures, not on a Windows host.
 
 ## What the package does not contain
 

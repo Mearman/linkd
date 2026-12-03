@@ -16,12 +16,24 @@ jobs:
           - { os: macos-13, target: x86_64-apple-darwin }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p linkd -p linkctl
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "linkd-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/linkd.exe", "target/${{ matrix.target }}/release/linkctl.exe" $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
       - name: Package
+        if: runner.os != 'Windows'
         run: |
           name="linkd-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
@@ -33,6 +45,8 @@ jobs:
           files: |
             linkd-*.tar.gz
             linkd-*.tar.gz.sha256
+            linkd-*.zip
+            linkd-*.zip.sha256
 
   formula:
     needs: build
@@ -49,10 +63,12 @@ jobs:
         run: gh release download "$GITHUB_REF_NAME" --pattern '*.sha256' --dir sums
       - name: Write the formula
         run: sh packaging/formula.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" sums > Formula/linkd.rb
-      - name: Commit the formula
+      - name: Write the Scoop manifest
+        run: sh packaging/scoop.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" sums > bucket/linkd.json
+      - name: Commit the formula and manifest
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/linkd.rb
-          git commit -m "chore: formula for ${GITHUB_REF_NAME}"
+          git add Formula/linkd.rb bucket/linkd.json
+          git commit -m "chore: package manifests for ${GITHUB_REF_NAME}"
           git push

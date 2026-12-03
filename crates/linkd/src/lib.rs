@@ -5,8 +5,10 @@
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use link_core::routing::{DirectLink, Routing, routes};
+use link_core::{DesiredRouting, RouteEntry};
 use link_proto::{Advert, Hello, LinkAdvert, Message, Reject, Verifier, seal};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 /// The cost recorded for a freshly discovered link until a probe measures it.
 pub const DEFAULT_COST: u32 = 1;
@@ -18,6 +20,14 @@ pub struct Send {
     pub bytes: Vec<u8>,
 }
 
+/// A peer heard directly on an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Neighbour {
+    cost: u32,
+    /// The peer's own address on this link, from its hello.
+    address: Option<Ipv4Addr>,
+}
+
 pub struct Node {
     machine: String,
     key: SigningKey,
@@ -25,7 +35,9 @@ pub struct Node {
     seq: u64,
     interfaces: Vec<String>,
     /// Peers heard directly, with the interface each was heard on.
-    direct: BTreeMap<(String, String), u32>,
+    direct: BTreeMap<(String, String), Neighbour>,
+    /// This machine's own address on each interface that has one.
+    addresses: BTreeMap<String, Ipv4Addr>,
     /// The sealed bytes of the newest advert from each machine, own included.
     adverts: BTreeMap<String, Vec<u8>>,
     decoded: BTreeMap<String, Advert>,
@@ -54,6 +66,7 @@ impl Node {
             seq: 0,
             interfaces: Vec::new(),
             direct: BTreeMap::new(),
+            addresses: BTreeMap::new(),
             adverts: BTreeMap::new(),
             decoded: BTreeMap::new(),
             rejected: Vec::new(),
@@ -62,6 +75,11 @@ impl Node {
 
     pub fn add_interface(&mut self, name: impl Into<String>) {
         self.interfaces.push(name.into());
+    }
+
+    /// Records this machine's address on an interface, so hellos and adverts carry it.
+    pub fn set_address(&mut self, interface: impl Into<String>, address: Ipv4Addr) {
+        self.addresses.insert(interface.into(), address);
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -78,6 +96,7 @@ impl Node {
                 let hello = Message::Hello(Hello {
                     machine: self.machine.clone(),
                     seq: self.next_seq(),
+                    address: self.addresses.get(&interface).copied(),
                 });
                 Send {
                     interface,
@@ -92,16 +111,17 @@ impl Node {
         let links = self
             .direct
             .iter()
-            .map(|((_, peer), &cost)| LinkAdvert {
+            .map(|((_, peer), neighbour)| LinkAdvert {
                 peer: peer.clone(),
                 up: true,
-                cost,
+                cost: neighbour.cost,
             })
             .collect();
         let advert = Advert {
             machine: self.machine.clone(),
             seq: self.next_seq(),
             links,
+            addresses: self.addresses.values().copied().collect(),
         };
         let bytes = seal(&Message::Advert(advert.clone()), &self.key);
         self.adverts.insert(self.machine.clone(), bytes.clone());
@@ -138,10 +158,23 @@ impl Node {
 
     fn on_hello(&mut self, interface: &str, hello: Hello) -> Vec<Send> {
         let key = (interface.to_owned(), hello.machine);
-        if self.direct.contains_key(&key) {
-            return Vec::new();
+        match self.direct.get_mut(&key) {
+            Some(known) if known.address == hello.address => return Vec::new(),
+            Some(known) => {
+                // The peer's address changed: only routes through it change, so no reply is needed.
+                known.address = hello.address;
+                return Vec::new();
+            }
+            None => {
+                self.direct.insert(
+                    key,
+                    Neighbour {
+                        cost: DEFAULT_COST,
+                        address: hello.address,
+                    },
+                );
+            }
         }
-        self.direct.insert(key, DEFAULT_COST);
         // Answer so a peer that started later learns of this machine, give it the whole link-state
         // database, and flood the new link.
         let mut out = self
@@ -202,6 +235,42 @@ impl Node {
             }
         }
         links
+    }
+
+    /// What this machine's host should hold: forwarding only if it relays for others, and a host
+    /// route to every address of each machine it reaches through a neighbour, via that
+    /// neighbour's address on the link.
+    pub fn desired_routing(&self) -> DesiredRouting {
+        let routing = self.routing();
+        let routes = routing
+            .routes
+            .iter()
+            .filter(|r| r.from == self.machine)
+            .filter_map(|r| {
+                let (interface, neighbour) = self
+                    .direct
+                    .iter()
+                    .find(|((_, peer), _)| *peer == r.next_hop)
+                    .map(|((interface, _), neighbour)| (interface, neighbour))?;
+                let via = neighbour.address?;
+                let destination = self.decoded.get(&r.to)?;
+                Some(
+                    destination
+                        .addresses
+                        .iter()
+                        .map(move |&address| RouteEntry {
+                            destination: address,
+                            via,
+                            interface: interface.clone(),
+                        }),
+                )
+            })
+            .flatten()
+            .collect();
+        DesiredRouting {
+            forwarding: routing.forwarders.contains(&self.machine),
+            routes,
+        }
     }
 
     /// The routes this node computes from the link-state it has heard.

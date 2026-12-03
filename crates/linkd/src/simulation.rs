@@ -15,6 +15,12 @@ struct Net {
     deliveries: usize,
 }
 
+/// A stable link-local address per machine and segment, so tests can name expected routes.
+fn address(machine: &str, segment: usize) -> std::net::Ipv4Addr {
+    let machine_index = machine.bytes().next().unwrap_or(b'A') - b'A' + 1;
+    std::net::Ipv4Addr::new(169, 254, machine_index, u8::try_from(segment).unwrap() + 1)
+}
+
 fn key(machine: &str) -> SigningKey {
     let mut seed = [0u8; 32];
     for (i, b) in machine.bytes().enumerate() {
@@ -47,10 +53,9 @@ impl Net {
         let mut endpoints = Vec::new();
         for machine in machines {
             let interface = format!("if{index}");
-            self.nodes
-                .get_mut(*machine)
-                .unwrap()
-                .add_interface(interface.clone());
+            let node = self.nodes.get_mut(*machine).unwrap();
+            node.add_interface(interface.clone());
+            node.set_address(interface.clone(), address(machine, index));
             endpoints.push((machine.to_string(), interface));
         }
         self.segments.push(endpoints);
@@ -238,6 +243,7 @@ fn frames_from_an_unpinned_or_tampered_sender_change_nothing() {
             machine: "Z".into(),
             seq: 1,
             links: vec![],
+            addresses: vec![],
         }),
         &outsider,
     );
@@ -260,4 +266,41 @@ fn frames_from_an_unpinned_or_tampered_sender_change_nothing() {
     );
     assert_eq!(net.nodes["A"].routing(), before);
     assert!(net.nodes["A"].rejected.len() >= 2);
+}
+
+#[test]
+fn a_machine_routes_to_a_far_machine_via_its_neighbour_and_only_relays_forward() {
+    let line = [("A", "B"), ("B", "C")];
+    let net = cabled(&["A", "B", "C"], &line);
+    let a = net.nodes["A"].desired_routing();
+    assert!(!a.forwarding, "A is an end of the line and relays nothing");
+    assert_eq!(a.routes.len(), 1);
+    assert_eq!(a.routes[0].destination, address("C", 1));
+    assert_eq!(
+        a.routes[0].via,
+        address("B", 0),
+        "via B's address on the A-B cable"
+    );
+    assert_eq!(a.routes[0].interface, "if0");
+    let b = net.nodes["B"].desired_routing();
+    assert!(b.forwarding, "B sits between A and C");
+    assert!(b.routes.is_empty(), "B reaches both ends directly");
+}
+
+#[test]
+fn routes_follow_a_link_drop_in_a_ring() {
+    let cables = [("A", "B"), ("B", "C"), ("C", "D"), ("D", "A")];
+    let mut net = cabled(&["A", "B", "C", "D"], &cables);
+    net.unplug(0);
+    let b = net.nodes["B"].desired_routing();
+    let to_d: Vec<_> = b
+        .routes
+        .iter()
+        .filter(|r| r.destination == address("D", 2) || r.destination == address("D", 3))
+        .collect();
+    assert!(!to_d.is_empty());
+    assert!(
+        to_d.iter().all(|r| r.via == address("C", 1)),
+        "B now reaches D through C only"
+    );
 }

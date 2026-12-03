@@ -8,6 +8,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 /// The protocol version this build speaks. A peer on a higher version is rejected, never guessed at.
 pub const VERSION: u16 = 1;
@@ -27,6 +28,8 @@ pub struct LinkAdvert {
 pub struct Hello {
     pub machine: String,
     pub seq: u64,
+    /// The sender's address on the interface the hello leaves from, when it has one.
+    pub address: Option<Ipv4Addr>,
 }
 
 /// Everything linkd peers send each other.
@@ -59,6 +62,8 @@ pub struct Advert {
     /// Strictly increases with every advert the machine sends; receivers drop anything not newer.
     pub seq: u64,
     pub links: Vec<LinkAdvert>,
+    /// Every address the machine holds on its direct links, which others route to.
+    pub addresses: Vec<Ipv4Addr>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +165,7 @@ mod tests {
                 up: true,
                 cost: 3,
             }],
+            addresses: vec![],
         })
     }
 
@@ -177,9 +183,16 @@ mod tests {
 
     #[test]
     fn a_tampered_payload_is_rejected() {
-        let mut bytes = seal(&advert("A", 1), &key(1));
-        let last_payload_byte = bytes.len() - 70;
-        bytes[last_payload_byte] ^= 1;
+        // Change the advertised cost inside an otherwise valid envelope, keeping the original
+        // signature, so the message still decodes and only the signature check can refuse it.
+        let mut envelope: Envelope = postcard::from_bytes(&seal(&advert("A", 1), &key(1))).unwrap();
+        let mut tampered: Message = postcard::from_bytes(&envelope.payload).unwrap();
+        let Message::Advert(ref mut advert) = tampered else {
+            unreachable!("the helper builds an advert")
+        };
+        advert.links[0].cost += 1;
+        envelope.payload = postcard::to_stdvec(&tampered).unwrap();
+        let bytes = postcard::to_stdvec(&envelope).unwrap();
         assert_eq!(verifier().open(&bytes), Err(Reject::BadSignature));
     }
 
@@ -248,7 +261,7 @@ mod tests {
     #[test]
     fn version_one_wire_bytes_are_stable() {
         let payload = postcard::to_stdvec(&advert("A", 1)).unwrap();
-        assert_eq!(payload, [1, 1, b'A', 1, 1, 1, b'B', 1, 3]);
+        assert_eq!(payload, [1, 1, b'A', 1, 1, 1, b'B', 1, 3, 0]);
     }
 
     #[test]
@@ -257,6 +270,7 @@ mod tests {
         let hello = Message::Hello(Hello {
             machine: "A".into(),
             seq: 3,
+            address: Some(Ipv4Addr::new(169, 254, 1, 2)),
         });
         assert_eq!(v.open(&seal(&hello, &key(1))), Ok(hello));
         assert!(matches!(

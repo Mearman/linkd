@@ -74,6 +74,16 @@ impl Node {
         }
     }
 
+    /// Starts this node's sequence numbers above `floor`. Peers drop anything not newer than the
+    /// last sequence number they accepted, so a restarted machine must resume above its previous
+    /// run; a wall-clock reading in milliseconds does that for as long as the clock does not go
+    /// backwards across the restart.
+    #[must_use]
+    pub fn with_seq_floor(mut self, floor: u64) -> Self {
+        self.seq = self.seq.max(floor);
+        self
+    }
+
     /// Starts using an interface; adding one already known changes nothing.
     pub fn add_interface(&mut self, name: impl Into<String>) {
         let name = name.into();
@@ -221,6 +231,16 @@ impl Node {
     }
 
     fn on_advert(&mut self, interface: &str, advert: Advert, bytes: &[u8]) -> Vec<Send> {
+        if advert.machine == self.machine {
+            // Only this machine signs its own adverts, so one it did not just make is a copy from
+            // before a restart that peers still hold. Its links are not this run's truth: move
+            // past its sequence number, so peers accept the replacement, and originate that.
+            if advert.seq >= self.seq {
+                self.seq = advert.seq;
+                return self.advertise();
+            }
+            return Vec::new();
+        }
         self.adverts.insert(advert.machine.clone(), bytes.to_vec());
         self.decoded.insert(advert.machine.clone(), advert);
         self.interfaces

@@ -91,6 +91,21 @@ impl Net {
         self.settle();
     }
 
+    /// One daemon tick on every node: hellos, then each node's periodic refresh of its own advert.
+    fn round(&mut self) {
+        let names: Vec<_> = self.nodes.keys().cloned().collect();
+        for name in &names {
+            let hellos = self.nodes.get_mut(name).unwrap().hellos();
+            self.send(name, hellos);
+        }
+        self.settle();
+        for name in &names {
+            let refresh = self.nodes.get_mut(name).unwrap().advertise();
+            self.send(name, refresh);
+        }
+        self.settle();
+    }
+
     fn settle(&mut self) {
         while let Some((machine, interface, bytes)) = self.queue.pop_front() {
             self.deliveries += 1;
@@ -303,4 +318,59 @@ fn routes_follow_a_link_drop_in_a_ring() {
         to_d.iter().all(|r| r.via == address("C", 1)),
         "B now reaches D through C only"
     );
+}
+
+fn advert_of(net: &Net, machine: &str) -> Advert {
+    net.nodes[machine].decoded[machine].clone()
+}
+
+/// A machine that lost its state and starts again with the same key, address and interfaces.
+fn reborn(net: &Net, machine: &str) -> Node {
+    let pins: Vec<_> = net
+        .nodes
+        .keys()
+        .map(|m| (m.clone(), key(m).verifying_key()))
+        .collect();
+    let mut node = Node::new(machine, key(machine), pins);
+    for (index, segment) in net.segments.iter().enumerate() {
+        for (m, interface) in segment {
+            if m == machine {
+                node.add_interface(interface.clone());
+                node.set_address(interface.clone(), address(machine, index));
+            }
+        }
+    }
+    node
+}
+
+#[test]
+fn a_flooded_copy_of_a_restarted_machines_old_advert_does_not_become_its_own_view() {
+    let mut net = cabled(&["A", "B", "C"], &[("A", "B"), ("B", "C")]);
+    let old = net.nodes["A"].adverts["B"].clone();
+    let old_seq = advert_of(&net, "B").seq;
+    net.nodes.insert("B".into(), reborn(&net, "B"));
+    let out = net.nodes.get_mut("B").unwrap().receive("if0", &old);
+    let b = &net.nodes["B"];
+    assert!(
+        b.decoded.get("B").is_none_or(|own| own.links.is_empty()),
+        "B has no neighbours yet, so the old advert's links must not be adopted"
+    );
+    assert!(b.routing().routes.is_empty());
+    assert!(
+        b.seq >= old_seq,
+        "B's sequence moves past the advert it did not originate"
+    );
+    assert!(!out.is_empty(), "B re-originates the truth at once");
+}
+
+#[test]
+fn a_restarted_machine_resumes_above_its_old_sequence_and_the_network_hears_it() {
+    let mut net = cabled(&["A", "B", "C"], &[("A", "B"), ("B", "C")]);
+    let old_seq = advert_of(&net, "B").seq;
+    net.nodes.insert(
+        "B".into(),
+        reborn(&net, "B").with_seq_floor(old_seq + 1_000),
+    );
+    net.round();
+    net.expect_everyone_agrees_with(&[("A", "B"), ("B", "C")], &[]);
 }

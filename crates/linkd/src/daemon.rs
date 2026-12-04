@@ -20,6 +20,11 @@ pub trait Prober {
 /// machine periodically floods its links again; the database converges within one period.
 pub const REFRESH_TICKS: u64 = 10;
 
+/// Consecutive ticks without a hello from a neighbour before the daemon counts its probe as lost.
+/// A neighbour sends one hello per tick, so this is how many it may miss. The carrier can stay up
+/// while the machine at the far end stops, so the probe alone never sees that.
+pub const HELLO_MISSES_TO_DEAD: u32 = 3;
+
 pub struct Daemon<B: Backend, P: Prober> {
     node: Node,
     backend: B,
@@ -63,8 +68,15 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             }
         }
         let mut out = self.node.hellos();
+        self.node.age();
         for (interface, peer) in self.node.neighbours() {
-            let sample = self.prober.probe(&interface, &peer);
+            // A healthy neighbour's hello arrives between ticks, so it reads 1 here after one tick.
+            let silent = self.node.silent_ticks(&interface, &peer).unwrap_or(0);
+            let sample = if silent > HELLO_MISSES_TO_DEAD {
+                Sample::Lost
+            } else {
+                self.prober.probe(&interface, &peer)
+            };
             let health = self
                 .health
                 .entry((interface.clone(), peer.clone()))
@@ -86,6 +98,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+    use link_core::probe::{FAILURES_TO_DOWN, SUCCESSES_TO_UP};
     use link_core::reconcile::Undo;
     use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
     use link_proto::{Hello, Message, seal};
@@ -223,6 +236,34 @@ pub(crate) mod tests {
                 .count();
         }
         assert_eq!(adverts, 2);
+    }
+
+    fn b_is_up(d: &Daemon<Host, Script>) -> bool {
+        d.node().direct[&("bridge0".to_owned(), "B".to_owned())].up
+    }
+
+    #[test]
+    fn a_neighbour_that_stops_saying_hello_goes_down_though_the_carrier_stays_up() {
+        // The prober only reads the carrier, which stays up when the machine at the far end
+        // stops running linkd; the missing hellos are the only sign.
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        for seq in 2..6 {
+            d.tick().unwrap();
+            d.receive("bridge0", &hello_from_b(seq));
+        }
+        assert!(b_is_up(&d), "hellos keep the link up");
+        for _ in 0..HELLO_MISSES_TO_DEAD + FAILURES_TO_DOWN + 1 {
+            d.tick().unwrap();
+        }
+        assert!(!b_is_up(&d));
+        d.receive("bridge0", &hello_from_b(100));
+        for _ in 0..SUCCESSES_TO_UP + 1 {
+            d.tick().unwrap();
+            d.receive("bridge0", &hello_from_b(101));
+        }
+        assert!(b_is_up(&d), "hearing it again brings the link back");
     }
 
     fn advert(machine: &str, seed: u8, seq: u64, peers: &[&str], address: Ipv4Addr) -> Vec<u8> {

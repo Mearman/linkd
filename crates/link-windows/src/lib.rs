@@ -277,8 +277,9 @@ impl<S: System> Backend for WindowsBackend<S> {
             .collect();
         let link_indexes: Vec<u32> = adapters
             .iter()
-            .filter(|a| medium(&a.description).is_some())
-            .map(|a| a.index)
+            .zip(&interfaces)
+            .filter(|(_, interface)| interface.medium.is_some())
+            .map(|(a, _)| a.index)
             .collect();
         let forwarding = !link_indexes.is_empty()
             && link_indexes.iter().all(|i| {
@@ -317,7 +318,22 @@ impl<S: System> Backend for WindowsBackend<S> {
                 } else {
                     ("Disabled", "Enabled")
                 };
-                let each = "Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Thunderbolt|USB' } | Set-NetIPInterface -AddressFamily IPv4 -Forwarding";
+                // The adapters the inventory calls links, so one forwards exactly when it is read
+                // back as forwarding: Thunderbolt, USB and direct Ethernet alike.
+                let aliases = self
+                    .inventory()?
+                    .interfaces
+                    .iter()
+                    .filter(|i| i.medium.is_some())
+                    .map(|i| quoted(&i.name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if aliases.is_empty() {
+                    return Err(BackendError("no link adapter to forward between".into()));
+                }
+                let each = format!(
+                    "Set-NetIPInterface -InterfaceAlias {} -AddressFamily IPv4 -Forwarding",
+                    aliases.join(",")
+                );
                 let undo = Undo {
                     action: action.clone(),
                     steps: vec![powershell(&format!("{each} {before}"))],
@@ -571,5 +587,31 @@ mod tests {
                 "{virtual_nic}"
             );
         }
+    }
+
+    #[test]
+    fn forwarding_covers_a_direct_ethernet_adapter_as_well_as_thunderbolt_and_usb() {
+        let nic = "Realtek PCIe GbE Family Controller";
+        let mut fake = with_extra_adapter(nic, "");
+        fake.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Enabled"},{"InterfaceIndex":20,"Forwarding":"Disabled"}]"#.into();
+        let mut backend = WindowsBackend::new(fake);
+        assert!(
+            !backend.inventory().unwrap().forwarding,
+            "a link adapter that does not forward means the machine does not"
+        );
+        backend
+            .apply(&Action::SetForwarding { enabled: true })
+            .unwrap();
+        let ran = backend.system.ran.join("\n");
+        let set = ran
+            .lines()
+            .find(|l| l.contains("-Forwarding Enabled"))
+            .expect("forwarding was enabled");
+        assert!(set.contains("'Ethernet 5'"), "{set}");
+        assert!(set.contains("'Ethernet 3'"), "{set}");
+        assert!(
+            !set.contains("'Ethernet',") && !set.contains("'Ethernet' "),
+            "the LAN adapter is not touched: {set}"
+        );
     }
 }

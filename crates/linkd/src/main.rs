@@ -67,11 +67,19 @@ fn start() -> Result<(), String> {
     let seed = host
         .read(&config.signing_key_file)
         .ok_or(format!("{}: cannot read", config.signing_key_file))?;
+    // Peers drop frames not newer than the last they accepted, so a restart resumes above the
+    // previous run's sequence numbers: milliseconds since the Unix epoch, each tick of which the
+    // node's counter stays well below.
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?
+        .as_millis();
     let node = Node::new(
         &config.machine,
         config.signing_key(&seed)?,
         config.peer_keys()?,
-    );
+    )
+    .with_seq_floor(u64::try_from(epoch_ms).map_err(|e| format!("clock: {e}"))?);
 
     #[cfg(target_os = "macos")]
     let mut backend = link_macos::MacBackend::new(Host);

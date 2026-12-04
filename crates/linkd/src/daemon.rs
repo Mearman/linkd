@@ -15,11 +15,17 @@ pub trait Prober {
     fn probe(&mut self, interface: &str, peer: &str) -> Sample;
 }
 
+/// Ticks between refreshes of this machine's own advert. A peer that restarted or joined late
+/// holds none of the link-state it missed, and a lost frame is never retransmitted, so every
+/// machine periodically floods its links again; the database converges within one period.
+pub const REFRESH_TICKS: u64 = 10;
+
 pub struct Daemon<B: Backend, P: Prober> {
     node: Node,
     backend: B,
     prober: P,
     health: BTreeMap<(String, String), Health>,
+    ticks: u64,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -29,6 +35,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             backend,
             prober,
             health: BTreeMap::new(),
+            ticks: 0,
         }
     }
 
@@ -65,6 +72,10 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             health.record(sample);
             let (up, cost) = (health.up, health.cost);
             out.extend(self.node.set_link(&interface, &peer, up, cost));
+        }
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(REFRESH_TICKS) {
+            out.extend(self.node.advertise());
         }
         reconcile_routing(&mut self.backend, &self.node.desired_routing())?;
         Ok(out)
@@ -193,6 +204,25 @@ pub(crate) mod tests {
         let after_third_loss = d.tick().unwrap();
         assert!(after_third_loss.len() >= 2, "hello plus the changed advert");
         assert!(d.node().routing().routes.is_empty());
+    }
+
+    #[test]
+    fn every_refresh_period_the_daemon_floods_its_own_advert_again() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        let mut adverts = 0;
+        for _ in 0..REFRESH_TICKS * 2 {
+            adverts += d
+                .tick()
+                .unwrap()
+                .iter()
+                .filter(|s| {
+                    let mut v = link_proto::Verifier::default();
+                    v.pin("A", key(1).verifying_key());
+                    matches!(v.open(&s.bytes), Ok(Message::Advert(_)))
+                })
+                .count();
+        }
+        assert_eq!(adverts, 2);
     }
 
     fn advert(machine: &str, seed: u8, seq: u64, peers: &[&str], address: Ipv4Addr) -> Vec<u8> {

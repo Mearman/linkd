@@ -443,4 +443,27 @@ mod tests {
         assert_eq!(find(&r, "A", "D").unwrap().path, ["A", "C", "D"]);
         assert_eq!(r.forwarders, BTreeSet::from(["C".to_string()]));
     }
+
+    #[test]
+    fn a_ring_does_not_leave_the_relaying_to_the_first_two_machines() {
+        // With a lowest-name tie-break only A and B would relay in a four-machine ring. The hash
+        // is a fixed function of the pair, so these outcomes are stable.
+        let four = routes(&ring([true; 4]));
+        assert!(four.forwarders.len() > 2, "{:?}", four.forwarders);
+        let names: Vec<String> = (0..6).map(|i| format!("M{i}")).collect();
+        let six: Vec<DirectLink> = (0..6)
+            .map(|i| DirectLink {
+                name: format!("l{i}"),
+                a: names[i].clone(),
+                b: names[(i + 1) % 6].clone(),
+                up: true,
+                cost: 1,
+            })
+            .collect();
+        assert_eq!(
+            routes(&six).forwarders.len(),
+            6,
+            "every machine of a six-ring relays"
+        );
+    }
 }

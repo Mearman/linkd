@@ -20,6 +20,7 @@ capture nm-active nmcli -t -f NAME,DEVICE,TYPE connection show --active
 capture kernel uname -srm
 
 for net in /sys/class/net/*; do
+  [ -e "$net" ] || continue
   name="$(basename "$net")"
   [ "$name" = lo ] && continue
   {

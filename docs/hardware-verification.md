@@ -1,0 +1,51 @@
+# Hardware verification
+
+Four checks need machines that cannot be simulated. Each lists what to run and what the output settles. `scripts/capture-linux.sh` and `scripts/capture-windows.ps1` only read: they change no address, route, setting or service. `linkd` and `linkctl configure --apply` change network configuration, so the steps that run them need the machine's owner to agree first.
+
+## Windows backend
+
+On a Windows host with a Thunderbolt, USB or direct Ethernet link:
+
+```powershell
+powershell -NoProfile -File scripts\capture-windows.ps1 capture-windows
+linkctl status
+linkctl diagnose
+```
+
+The five `.json` files are the backend's exact inputs, so they replace the fixtures in `crates/link-windows`; one adapter and an empty result both need capturing, because `ConvertTo-Json` prints a single object where the backend expects an array and nothing where it expects an empty one. `physical-media-type.txt` settles what `PhysicalMediaType` prints for a physical wired adapter against the virtual ones the backend excludes by name. The Windows service story is the remaining check: whether `linkd.exe` run as a service by Scoop's shim or by `sc.exe` starts before login.
+
+## RDMA and ConnectX-7
+
+On each of two cabled DGX Sparks:
+
+```sh
+sh scripts/capture-linux.sh capture-linux
+linkctl status --json
+linkctl nccl
+```
+
+`capture-linux/infiniband` holds every port file the backend reads, including `rate` on a RoCE port; its behaviour there is what replaces the synthetic fixture. `ethtool-<interface>` and `net-<interface>` show whether the link comes up at full speed with link-local addresses only. Then run an NCCL test with the environment `linkctl nccl` prints.
+
+## Frame attribution through the real transport
+
+On two or more hosts joined by a real cable, on each supported operating system:
+
+```sh
+linkctl diagnose
+sudo linkd /path/to/config.json
+```
+
+Each host's `linkctl status` should list the other as a neighbour on the cabled interface and no other. Each machine needs a config with its own signing seed and the peers' public keys (`linkd pubkey <config>` prints the key to pin).
+
+## A free wired NIC beside a DHCP lease
+
+On a Linux host with a free wired NIC that can be cabled to a peer and then to a LAN with DHCP:
+
+```sh
+sh scripts/capture-linux.sh before
+sudo linkd /path/to/config.json
+# connect the NIC to the DHCP LAN
+sh scripts/capture-linux.sh after
+```
+
+Compare `ip-addr.json` and `nm-active` between the two directories, and watch whether the link-local address stays through a transfer while NetworkManager retries the lease.

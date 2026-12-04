@@ -2,6 +2,23 @@
 
 Four checks need machines that cannot be simulated. Each lists what to run and what the output settles. `scripts/capture-linux.sh` and `scripts/capture-windows.ps1` only read: they change no address, route, setting or service. `linkd` and `linkctl configure --apply` change network configuration, so the steps that run them need the machine's owner to agree first.
 
+Install `linkd` and `linkctl` first (the README's Install section), and run the daemon as root or Administrator.
+
+## The daemon's config
+
+Every step that starts `linkd` needs a config file. It names this machine, the file holding its signing seed (64 hexadecimal digits, readable by the daemon's user only) and the machines it trusts, each with the public key printed by `linkd pubkey` on that machine:
+
+```json
+{
+  "machine": "host-a",
+  "signing_key_file": "/etc/linkd/seed",
+  "tick_ms": 1000,
+  "peers": [{ "machine": "host-b", "public_key": "<64 hexadecimal digits>" }]
+}
+```
+
+Create the seed with `openssl rand -hex 32 > /etc/linkd/seed` under `umask 077`, write the config without peers, run `linkd pubkey config.json` on each host, then add each host's key to the others' configs.
+
 ## Windows backend
 
 On a Windows host with a Thunderbolt, USB or direct Ethernet link:

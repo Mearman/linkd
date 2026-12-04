@@ -27,6 +27,8 @@ struct Neighbour {
     cost: u32,
     /// The peer's own address on this link, from its hello.
     address: Option<Ipv4Addr>,
+    /// Ticks since this peer's last hello, counted by [`Node::age`].
+    silent: u32,
 }
 
 pub struct Node {
@@ -114,6 +116,20 @@ impl Node {
         self.advertise()
     }
 
+    /// Counts one tick of silence against every neighbour; a hello from it resets its count.
+    pub fn age(&mut self) {
+        for neighbour in self.direct.values_mut() {
+            neighbour.silent = neighbour.silent.saturating_add(1);
+        }
+    }
+
+    /// Ticks since the neighbour's last hello, or `None` when it is not a neighbour.
+    pub fn silent_ticks(&self, interface: &str, peer: &str) -> Option<u32> {
+        self.direct
+            .get(&(interface.to_owned(), peer.to_owned()))
+            .map(|n| n.silent)
+    }
+
     /// Records this machine's address on an interface, so hellos and adverts carry it.
     pub fn set_address(&mut self, interface: impl Into<String>, address: Ipv4Addr) {
         self.addresses.insert(interface.into(), address);
@@ -196,8 +212,12 @@ impl Node {
     fn on_hello(&mut self, interface: &str, hello: Hello) -> Vec<Send> {
         let key = (interface.to_owned(), hello.machine);
         match self.direct.get_mut(&key) {
-            Some(known) if known.address == hello.address => return Vec::new(),
+            Some(known) if known.address == hello.address => {
+                known.silent = 0;
+                return Vec::new();
+            }
             Some(known) => {
+                known.silent = 0;
                 // The peer's address changed: only routes through it change, so no reply is needed.
                 known.address = hello.address;
                 return Vec::new();
@@ -209,6 +229,7 @@ impl Node {
                         up: true,
                         cost: DEFAULT_COST,
                         address: hello.address,
+                        silent: 0,
                     },
                 );
             }

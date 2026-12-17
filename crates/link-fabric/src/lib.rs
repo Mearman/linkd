@@ -386,11 +386,18 @@ mod tests {
         let topo = disc.infer_topology_domains(h1).await.unwrap();
         assert_eq!(topo.inferred_site, "site-local-2001:db8:42::/56");
         assert_eq!(topo.inferred_asn, Some(64512));
-        assert_eq!(topo.shared_domain_id.as_deref(), Some("wan-ecn:2001:db8:42::/56"));
+        assert_eq!(
+            topo.shared_domain_id.as_deref(),
+            Some("wan-ecn:2001:db8:42::/56")
+        );
 
         let events = disc.subscribe_link_events().await.unwrap();
         assert!(events.iter().any(|e| e.kind == LinkEventKind::Up));
-        assert!(events.iter().any(|e| e.kind == LinkEventKind::PmtuChanged(1500)));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == LinkEventKind::PmtuChanged(1500))
+        );
         assert!(events.iter().any(|e| e.kind == LinkEventKind::DegradedEcn));
     }
 }

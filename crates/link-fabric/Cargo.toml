@@ -1,0 +1,15 @@
+[package]
+name = "linkd-fabric"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+link-core = { path = "../link-core" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", tag = "m1-verified" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", tag = "m1-verified" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+
+[lints]
+workspace = true

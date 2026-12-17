@@ -1,0 +1,396 @@
+#![forbid(unsafe_code)]
+//! Fabric `UnderlayDiscovery` adapter over `link-core` physical interface inventories,
+//! endpoint-local EWMA probes, and implicit `/56` / `< 2 ms` / ECN topology inference.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use async_trait::async_trait;
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::resources::{EdgeLinkMetrics, LinkCostClass, PairwiseLinkTier};
+use fabric_traits::{
+    FabricError, FabricResult, LinkEvent, LinkEventKind, TopologyInference, UnderlayDiscovery,
+    UnderlayPath,
+};
+use link_core::{Inventory, Medium};
+use tokio::sync::Mutex;
+
+const EWMA_ALPHA: f64 = 0.25;
+
+#[derive(Debug, Clone)]
+pub struct EdgeProbeSample {
+    pub tier: PairwiseLinkTier,
+    pub bw_up_bps: u64,
+    pub bw_down_bps: u64,
+    pub rtt_ms: f64,
+    pub bufferbloat_ms: f64,
+    pub pmtu_bytes: u16,
+    pub cost_class: LinkCostClass,
+    pub remote_wan_flow_bytes: u64,
+    pub ecn_congested: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReflexiveObservation {
+    pub observed_ipv6_prefix_56: Option<String>,
+    pub asn: Option<u32>,
+    pub ecn_onset: bool,
+}
+
+#[derive(Debug, Default)]
+struct HostState {
+    inventory: Inventory,
+    reflexive: Option<ReflexiveObservation>,
+}
+
+/// Endpoint-local `UnderlayDiscovery` engine backed by `link-core` physical link state.
+#[derive(Debug, Default)]
+pub struct LinkdUnderlayDiscovery {
+    hosts: Mutex<BTreeMap<HostId, HostState>>,
+    edges: Mutex<BTreeMap<(HostId, HostId), EdgeLinkMetrics>>,
+    events: Mutex<Vec<LinkEvent>>,
+}
+
+impl LinkdUnderlayDiscovery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Update a host's physical link inventory from `link-core` and emit link-up/down events.
+    pub async fn update_inventory(&self, host_id: HostId, inventory: Inventory) {
+        let mut new_events = Vec::new();
+        {
+            let mut hosts = self.hosts.lock().await;
+            let prev = hosts.get(&host_id).map(|h| h.inventory.clone());
+            for iface in &inventory.interfaces {
+                let was_up = prev
+                    .as_ref()
+                    .and_then(|inv| inv.interfaces.iter().find(|i| i.name == iface.name))
+                    .is_some_and(|i| i.carrier);
+                if iface.carrier && !was_up {
+                    new_events.push(LinkEvent {
+                        underlay_id: iface.name.clone(),
+                        kind: LinkEventKind::Up,
+                        observed_at_boot: BootTime::now(),
+                    });
+                } else if !iface.carrier && was_up {
+                    new_events.push(LinkEvent {
+                        underlay_id: iface.name.clone(),
+                        kind: LinkEventKind::Down,
+                        observed_at_boot: BootTime::now(),
+                    });
+                }
+            }
+            hosts.entry(host_id).or_default().inventory = inventory;
+        }
+        if !new_events.is_empty() {
+            self.events.lock().await.extend(new_events);
+        }
+    }
+
+    /// Record a host's reflexive `/56` / ASN / ECN observation for implicit domain inference.
+    pub async fn record_reflexive(&self, host_id: HostId, obs: ReflexiveObservation) {
+        let mut hosts = self.hosts.lock().await;
+        hosts.entry(host_id).or_default().reflexive = Some(obs);
+    }
+
+    /// Feed a directional point-to-point probe sample into EWMA edge metrics (zero $O(N^2)$ gossip).
+    pub async fn ingest_probe(&self, src: HostId, dst: HostId, sample: EdgeProbeSample) {
+        let mut evs = Vec::new();
+        {
+            let mut edges = self.edges.lock().await;
+            match edges.get_mut(&(src, dst)) {
+                None => {
+                    edges.insert(
+                        (src, dst),
+                        EdgeLinkMetrics {
+                            src_host_id: src.0,
+                            dst_host_id: dst.0,
+                            pairwise_link_tier: sample.tier,
+                            bw_up_bps: sample.bw_up_bps,
+                            bw_down_bps: sample.bw_down_bps,
+                            p95_rtt_ms: sample.rtt_ms,
+                            bufferbloat_ms: sample.bufferbloat_ms,
+                            pmtu_bytes: sample.pmtu_bytes,
+                            link_cost_class: sample.cost_class,
+                            remote_wan_flow_bytes: sample.remote_wan_flow_bytes,
+                        },
+                    );
+                }
+                Some(cur) => {
+                    cur.pairwise_link_tier = sample.tier;
+                    cur.bw_up_bps = ewma_u64(cur.bw_up_bps, sample.bw_up_bps);
+                    cur.bw_down_bps = ewma_u64(cur.bw_down_bps, sample.bw_down_bps);
+                    cur.p95_rtt_ms = ewma_f64(cur.p95_rtt_ms, sample.rtt_ms);
+                    cur.bufferbloat_ms = ewma_f64(cur.bufferbloat_ms, sample.bufferbloat_ms);
+                    cur.link_cost_class = sample.cost_class;
+                    cur.remote_wan_flow_bytes = cur
+                        .remote_wan_flow_bytes
+                        .saturating_add(sample.remote_wan_flow_bytes);
+                    if cur.pmtu_bytes != sample.pmtu_bytes {
+                        cur.pmtu_bytes = sample.pmtu_bytes;
+                        evs.push(LinkEvent {
+                            underlay_id: format!("edge-pmtu-{}", sample.pmtu_bytes),
+                            kind: LinkEventKind::PmtuChanged(sample.pmtu_bytes),
+                            observed_at_boot: BootTime::now(),
+                        });
+                    }
+                }
+            }
+        }
+        if sample.ecn_congested {
+            evs.push(LinkEvent {
+                underlay_id: "wan-ecn".into(),
+                kind: LinkEventKind::DegradedEcn,
+                observed_at_boot: BootTime::now(),
+            });
+        }
+        if !evs.is_empty() {
+            self.events.lock().await.extend(evs);
+        }
+    }
+
+    /// Rank a pair's link tier cleanly from `Medium`.
+    pub const fn medium_to_tier(medium: Option<Medium>) -> PairwiseLinkTier {
+        match medium {
+            Some(Medium::Thunderbolt) | Some(Medium::UsbNcm) => PairwiseLinkTier::ThunderboltUsb4,
+            Some(Medium::DirectEthernet) | Some(Medium::Lan) => PairwiseLinkTier::LanDirect,
+            None => PairwiseLinkTier::WanDirect,
+        }
+    }
+}
+
+fn ewma_f64(prev: f64, sample: f64) -> f64 {
+    prev * (1.0 - EWMA_ALPHA) + sample * EWMA_ALPHA
+}
+
+fn ewma_u64(prev: u64, sample: u64) -> u64 {
+    let blended = ewma_f64(prev as f64, sample as f64);
+    blended.round().max(0.0) as u64
+}
+
+fn medium_label(medium: Option<Medium>) -> (&'static str, bool, u16) {
+    match medium {
+        Some(Medium::Thunderbolt) => ("thunderbolt", true, 9000),
+        Some(Medium::UsbNcm) => ("usb4-ncm", true, 4096),
+        Some(Medium::DirectEthernet) => ("direct-eth", true, 9000),
+        Some(Medium::Lan) => ("lan", true, 1500),
+        None => ("wan", false, 1500),
+    }
+}
+
+#[async_trait]
+impl UnderlayDiscovery for LinkdUnderlayDiscovery {
+    async fn discover_underlays(&self, host_id: HostId) -> FabricResult<Vec<UnderlayPath>> {
+        let hosts = self.hosts.lock().await;
+        let state = hosts
+            .get(&host_id)
+            .ok_or_else(|| FabricError::NotFound("host inventory absent".into()))?;
+        let mut paths = Vec::new();
+        for iface in &state.inventory.interfaces {
+            if !iface.carrier {
+                continue;
+            }
+            let (kind, p2p_direct, mtu) = medium_label(iface.medium);
+            let local_addr = iface
+                .address
+                .map(|(a, _)| IpAddr::V4(a.ip))
+                .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            paths.push(UnderlayPath {
+                underlay_id: iface.name.clone(),
+                interface_name: iface.name.clone(),
+                kind: kind.into(),
+                local_addr,
+                mtu,
+                p2p_direct,
+            });
+        }
+        Ok(paths)
+    }
+
+    async fn measure_edge_metrics(
+        &self,
+        src: HostId,
+        dst: HostId,
+    ) -> FabricResult<EdgeLinkMetrics> {
+        let edges = self.edges.lock().await;
+        edges
+            .get(&(src, dst))
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("edge metrics unavailable".into()))
+    }
+
+    async fn subscribe_link_events(&self) -> FabricResult<Vec<LinkEvent>> {
+        let mut guard = self.events.lock().await;
+        Ok(std::mem::take(&mut *guard))
+    }
+
+    async fn infer_topology_domains(&self, host_id: HostId) -> FabricResult<TopologyInference> {
+        let hosts = self.hosts.lock().await;
+        let edges = self.edges.lock().await;
+
+        let host_state = hosts.get(&host_id);
+        let reflexive = host_state.and_then(|s| s.reflexive.as_ref());
+
+        // Fast direct LAN/Thunderbolt adjacency (< 2 ms RTT) implies colocated site domain.
+        let low_latency_local = edges.iter().any(|((src, _), m)| {
+            *src == host_id
+                && matches!(
+                    m.pairwise_link_tier,
+                    PairwiseLinkTier::ThunderboltUsb4 | PairwiseLinkTier::LanDirect
+                )
+                && m.p95_rtt_ms < 2.0
+        });
+
+        let prefix56 = reflexive.and_then(|r| r.observed_ipv6_prefix_56.clone());
+        let asn = reflexive.and_then(|r| r.asn);
+        let ecn = reflexive.is_some_and(|r| r.ecn_onset);
+
+        let inferred_site = if low_latency_local {
+            prefix56
+                .as_deref()
+                .map(|p| format!("site-local-{p}"))
+                .unwrap_or_else(|| "site-direct-sub2ms".into())
+        } else if let Some(ref p) = prefix56 {
+            format!("site-prefix-{p}")
+        } else {
+            "site-unknown".into()
+        };
+
+        let shared_domain_id = prefix56.as_ref().map(|p| {
+            if ecn {
+                format!("wan-ecn:{p}")
+            } else {
+                format!("wan:{p}")
+            }
+        });
+
+        Ok(TopologyInference {
+            inferred_site,
+            inferred_asn: asn,
+            shared_domain_id,
+            observed_prefix_56: prefix56,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use link_core::{Address, AddressSource, Interface};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn underlay_discovery_tiers_ewma_topology_and_events() {
+        let disc = LinkdUnderlayDiscovery::new();
+        let h1 = HostId([1u8; 32]);
+        let h2 = HostId([2u8; 32]);
+
+        disc.update_inventory(
+            h1,
+            Inventory {
+                interfaces: vec![
+                    Interface {
+                        name: "tb0".into(),
+                        medium: Some(Medium::Thunderbolt),
+                        carrier: true,
+                        address: Some((
+                            Address {
+                                ip: Ipv4Addr::new(169, 254, 1, 1),
+                                prefix: 16,
+                            },
+                            AddressSource::Automatic,
+                        )),
+                        default_route: false,
+                        speed_mbps: Some(40_000),
+                        manager_owned: false,
+                    },
+                    Interface {
+                        name: "wlan0".into(),
+                        medium: None,
+                        carrier: true,
+                        address: Some((
+                            Address {
+                                ip: Ipv4Addr::new(192, 168, 1, 20),
+                                prefix: 24,
+                            },
+                            AddressSource::Automatic,
+                        )),
+                        default_route: true,
+                        speed_mbps: Some(600),
+                        manager_owned: true,
+                    },
+                ],
+                ..Inventory::default()
+            },
+        )
+        .await;
+
+        let underlays = disc.discover_underlays(h1).await.unwrap();
+        assert_eq!(underlays.len(), 2);
+        assert_eq!(underlays[0].kind, "thunderbolt");
+        assert!(underlays[0].p2p_direct);
+        assert_eq!(underlays[0].mtu, 9000);
+
+        // Two probes verify EWMA smoothing + PMTU change event.
+        disc.ingest_probe(
+            h1,
+            h2,
+            EdgeProbeSample {
+                tier: PairwiseLinkTier::ThunderboltUsb4,
+                bw_up_bps: 20_000_000_000,
+                bw_down_bps: 20_000_000_000,
+                rtt_ms: 0.4,
+                bufferbloat_ms: 0.1,
+                pmtu_bytes: 9000,
+                cost_class: LinkCostClass::LocalBusFree,
+                remote_wan_flow_bytes: 0,
+                ecn_congested: false,
+            },
+        )
+        .await;
+        disc.ingest_probe(
+            h1,
+            h2,
+            EdgeProbeSample {
+                tier: PairwiseLinkTier::ThunderboltUsb4,
+                bw_up_bps: 16_000_000_000,
+                bw_down_bps: 16_000_000_000,
+                rtt_ms: 0.8,
+                bufferbloat_ms: 0.5,
+                pmtu_bytes: 1500,
+                cost_class: LinkCostClass::LocalBusFree,
+                remote_wan_flow_bytes: 0,
+                ecn_congested: true,
+            },
+        )
+        .await;
+
+        let edge = disc.measure_edge_metrics(h1, h2).await.unwrap();
+        assert_eq!(edge.pairwise_link_tier, PairwiseLinkTier::ThunderboltUsb4);
+        assert!((edge.p95_rtt_ms - 0.5).abs() < 0.01);
+        assert_eq!(edge.pmtu_bytes, 1500);
+
+        disc.record_reflexive(
+            h1,
+            ReflexiveObservation {
+                observed_ipv6_prefix_56: Some("2001:db8:42::/56".into()),
+                asn: Some(64512),
+                ecn_onset: true,
+            },
+        )
+        .await;
+        let topo = disc.infer_topology_domains(h1).await.unwrap();
+        assert_eq!(topo.inferred_site, "site-local-2001:db8:42::/56");
+        assert_eq!(topo.inferred_asn, Some(64512));
+        assert_eq!(topo.shared_domain_id.as_deref(), Some("wan-ecn:2001:db8:42::/56"));
+
+        let events = disc.subscribe_link_events().await.unwrap();
+        assert!(events.iter().any(|e| e.kind == LinkEventKind::Up));
+        assert!(events.iter().any(|e| e.kind == LinkEventKind::PmtuChanged(1500)));
+        assert!(events.iter().any(|e| e.kind == LinkEventKind::DegradedEcn));
+    }
+}

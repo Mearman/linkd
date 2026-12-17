@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "fabric-schema"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+source = "git+https://github.com/ExaDev/fabric.git?rev=af1390d652f4fe101681308ce40a299c37f44ad9#af1390d652f4fe101681308ce40a299c37f44ad9"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -320,7 +320,7 @@ dependencies = [
 [[package]]
 name = "fabric-schema-macros"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+source = "git+https://github.com/ExaDev/fabric.git?rev=af1390d652f4fe101681308ce40a299c37f44ad9#af1390d652f4fe101681308ce40a299c37f44ad9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -330,7 +330,7 @@ dependencies = [
 [[package]]
 name = "fabric-traits"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+source = "git+https://github.com/ExaDev/fabric.git?rev=af1390d652f4fe101681308ce40a299c37f44ad9#af1390d652f4fe101681308ce40a299c37f44ad9"
 dependencies = [
  "async-trait",
  "fabric-schema",

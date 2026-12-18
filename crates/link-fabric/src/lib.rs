@@ -159,6 +159,95 @@ impl LinkdUnderlayDiscovery {
             None => PairwiseLinkTier::WanDirect,
         }
     }
+
+    /// Normalize and ingest macOS Thunderbolt Bridge (`bridge*`) interfaces into `UnderlayDiscovery`,
+    /// recording low-latency `ThunderboltUsb4` (`9000` MTU) edge metrics when `peer_id` is supplied.
+    pub async fn ingest_darwin_bridge_inventory(
+        &self,
+        host_id: HostId,
+        peer_id: Option<HostId>,
+        mut inventory: Inventory,
+    ) {
+        let mut thunderbolt_up = false;
+        for iface in &mut inventory.interfaces {
+            if iface.name.starts_with("bridge") {
+                iface.medium = Some(Medium::Thunderbolt);
+                if iface.speed_mbps.is_none() {
+                    iface.speed_mbps = Some(40_000);
+                }
+                if iface.carrier {
+                    thunderbolt_up = true;
+                }
+            }
+        }
+        self.update_inventory(host_id, inventory).await;
+        if thunderbolt_up
+            && let Some(dst) = peer_id
+        {
+            self.ingest_probe(
+                host_id,
+                dst,
+                EdgeProbeSample {
+                    tier: PairwiseLinkTier::ThunderboltUsb4,
+                    bw_up_bps: 40_000_000_000,
+                    bw_down_bps: 40_000_000_000,
+                    rtt_ms: 0.3,
+                    bufferbloat_ms: 0.1,
+                    pmtu_bytes: 9000,
+                    cost_class: LinkCostClass::LocalBusFree,
+                    remote_wan_flow_bytes: 0,
+                    ecn_congested: false,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Probe live macOS `Thunderbolt Bridge` + wired USB/NCM links via `link_macos::MacBackend`.
+    #[cfg(target_os = "macos")]
+    pub async fn probe_macos_thunderbolt_bridge(
+        &self,
+        host_id: HostId,
+    ) -> FabricResult<Vec<UnderlayPath>> {
+        use link_core::reconcile::Backend;
+        let inv = link_macos::MacBackend::new(OsMacSystem)
+            .inventory()
+            .map_err(|e| FabricError::Transport(format!("macOS backend inventory: {e:?}")))?;
+        self.ingest_darwin_bridge_inventory(host_id, None, inv).await;
+        self.discover_underlays(host_id).await
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct OsMacSystem;
+
+#[cfg(target_os = "macos")]
+impl link_core::system::System for OsMacSystem {
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn write(&mut self, path: &str, contents: &str) -> Result<(), String> {
+        std::fs::write(path, contents).map_err(|e| format!("write {path}: {e}"))
+    }
+
+    fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+        let Some((prog, rest)) = argv.split_first() else {
+            return Err("empty command".into());
+        };
+        let out = std::process::Command::new(prog)
+            .args(rest)
+            .output()
+            .map_err(|e| format!("run {prog}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{prog} exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 fn ewma_f64(prev: f64, sample: f64) -> f64 {
@@ -399,5 +488,48 @@ mod tests {
                 .any(|e| e.kind == LinkEventKind::PmtuChanged(1500))
         );
         assert!(events.iter().any(|e| e.kind == LinkEventKind::DegradedEcn));
+    }
+
+    #[tokio::test]
+    async fn darwin_bridge_inventory_classifies_thunderbolt_and_sub2ms_site() {
+        let disc = LinkdUnderlayDiscovery::new();
+        let h_mac = HostId([0xa1; 32]);
+        let h_peer = HostId([0xb2; 32]);
+        disc.ingest_darwin_bridge_inventory(
+            h_mac,
+            Some(h_peer),
+            Inventory {
+                interfaces: vec![Interface {
+                    name: "bridge0".into(),
+                    medium: None,
+                    carrier: true,
+                    address: Some((
+                        Address {
+                            ip: Ipv4Addr::new(169, 254, 12, 1),
+                            prefix: 16,
+                        },
+                        AddressSource::Automatic,
+                    )),
+                    default_route: false,
+                    speed_mbps: None,
+                    manager_owned: false,
+                }],
+                ..Inventory::default()
+            },
+        )
+        .await;
+
+        let underlays = disc.discover_underlays(h_mac).await.unwrap();
+        assert_eq!(underlays.len(), 1);
+        assert_eq!(underlays[0].kind, "thunderbolt");
+        assert_eq!(underlays[0].mtu, 9000);
+        assert!(underlays[0].p2p_direct);
+
+        let edge = disc.measure_edge_metrics(h_mac, h_peer).await.unwrap();
+        assert_eq!(edge.pairwise_link_tier, PairwiseLinkTier::ThunderboltUsb4);
+        assert!(edge.p95_rtt_ms < 2.0);
+
+        let topo = disc.infer_topology_domains(h_mac).await.unwrap();
+        assert_eq!(topo.inferred_site, "site-direct-sub2ms");
     }
 }

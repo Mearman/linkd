@@ -1,27 +1,27 @@
 class Linkd < Formula
   desc "Configures, troubleshoots and maintains direct Thunderbolt, USB and LAN links between machines"
   homepage "https://github.com/Mearman/linkd"
-  version "0.2.0"
+  version "0.3.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/Mearman/linkd/releases/download/v0.2.0/linkd-v0.2.0-aarch64-apple-darwin.tar.gz"
-      sha256 "5499580bb23e29ff66ce02d2b5ab6a562792bfbaf0334eacc9e850ca1686d48b"
+      url "https://github.com/Mearman/linkd/releases/download/v0.3.0/linkd-v0.3.0-aarch64-apple-darwin.tar.gz"
+      sha256 "e62ff85983018db4bd9e037c39bb734b7ea1c1412fabd08cba9b14eeae5cf2ed"
     end
     on_intel do
-      url "https://github.com/Mearman/linkd/releases/download/v0.2.0/linkd-v0.2.0-x86_64-apple-darwin.tar.gz"
-      sha256 "675234f14fa5d9e8db7b6a618a9d62b9db30bcd61556598a79968de16cd7fd08"
+      url "https://github.com/Mearman/linkd/releases/download/v0.3.0/linkd-v0.3.0-x86_64-apple-darwin.tar.gz"
+      sha256 "6f380844f932698aff5e10a10cd8afe9426089bd9251735c0728b265c8a065b3"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Mearman/linkd/releases/download/v0.2.0/linkd-v0.2.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "e26508696bfe5ed7244b3f4262556bd2b24e18e8dbc1f457a1ae160e8ffba887"
+      url "https://github.com/Mearman/linkd/releases/download/v0.3.0/linkd-v0.3.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "d7b694036b8fadeb5526bb72a83d9fa8769c53ee9c6b26a59fa6c9f131809509"
     end
     on_intel do
-      url "https://github.com/Mearman/linkd/releases/download/v0.2.0/linkd-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "4e93eff414dca92d0cad7c4c9cae1d161ef157300dff82da8c796ba351635f3f"
+      url "https://github.com/Mearman/linkd/releases/download/v0.3.0/linkd-v0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "055f8f80678a031c73261e8b3799d24dc301454818b6872874e6cc127f80f8e4"
     end
   end
 

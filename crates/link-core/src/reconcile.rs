@@ -4,7 +4,7 @@
 //! the undo entry that restores the prior state. [`reconcile`] runs one read, plan and apply
 //! round; running it again on an unchanged system applies nothing.
 
-use crate::{Action, DesiredRouting, Diagnosis, Inventory, plan, plan_routing};
+use crate::{Action, DesiredRouting, Diagnosis, Inventory, plan, plan_routing_with_ownership};
 
 /// What a backend can fail with; carries the backend's own message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,18 +49,28 @@ pub fn reconcile_routing(
     backend: &mut impl Backend,
     desired: &DesiredRouting,
 ) -> Result<Outcome, BackendError> {
-    round(backend, Some(desired))
+    reconcile_routing_with_ownership(backend, desired, true)
+}
+
+/// Like [`reconcile_routing`], but only turns IP forwarding off when `forwarding_owned_by_linkd`
+/// is true.
+pub fn reconcile_routing_with_ownership(
+    backend: &mut impl Backend,
+    desired: &DesiredRouting,
+    forwarding_owned_by_linkd: bool,
+) -> Result<Outcome, BackendError> {
+    round(backend, Some((desired, forwarding_owned_by_linkd)))
 }
 
 fn round(
     backend: &mut impl Backend,
-    desired: Option<&DesiredRouting>,
+    desired: Option<(&DesiredRouting, bool)>,
 ) -> Result<Outcome, BackendError> {
     let inventory = backend.inventory()?;
     let plan = plan(&inventory);
     let mut actions = plan.actions;
-    if let Some(desired) = desired {
-        actions.extend(plan_routing(&inventory, desired));
+    if let Some((desired, owned)) = desired {
+        actions.extend(plan_routing_with_ownership(&inventory, desired, owned));
     }
     let mut outcome = Outcome {
         diagnoses: plan.diagnoses,
@@ -234,5 +244,28 @@ mod tests {
             fail_apply: false,
         };
         assert!(reconcile(&mut fake).unwrap().applied.is_empty());
+    }
+
+    #[test]
+    fn pre_existing_forwarding_is_preserved_when_not_owned_by_linkd() {
+        let mut fake = Fake {
+            inventory: Inventory {
+                forwarding: true,
+                routes: vec![route(1)],
+                ..Inventory::default()
+            },
+            fail_apply: false,
+        };
+        let desired = DesiredRouting {
+            forwarding: false,
+            routes: Vec::new(),
+        };
+        let outcome = reconcile_routing_with_ownership(&mut fake, &desired, false).unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert!(fake.inventory.routes.is_empty());
+        assert!(
+            fake.inventory.forwarding,
+            "must preserve pre-existing forwarding"
+        );
     }
 }

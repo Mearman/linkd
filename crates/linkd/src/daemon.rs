@@ -7,7 +7,7 @@
 
 use crate::{Node, Send};
 use link_core::probe::{Health, Sample};
-use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing};
+use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
 use std::collections::BTreeMap;
 
 /// Measures one link to one peer.
@@ -31,6 +31,7 @@ pub struct Daemon<B: Backend, P: Prober> {
     prober: P,
     health: BTreeMap<(String, String), Health>,
     ticks: u64,
+    forwarding_owned: bool,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -41,6 +42,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             prober,
             health: BTreeMap::new(),
             ticks: 0,
+            forwarding_owned: false,
         }
     }
 
@@ -89,7 +91,20 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         if self.ticks.is_multiple_of(REFRESH_TICKS) {
             out.extend(self.node.advertise());
         }
-        reconcile_routing(&mut self.backend, &self.node.desired_routing())?;
+        let outcome = reconcile_routing_with_ownership(
+            &mut self.backend,
+            &self.node.desired_routing(),
+            self.forwarding_owned,
+        )?;
+        for undo in &outcome.applied {
+            match undo.action {
+                link_core::Action::SetForwarding { enabled: true } => self.forwarding_owned = true,
+                link_core::Action::SetForwarding { enabled: false } => {
+                    self.forwarding_owned = false
+                }
+                _ => {}
+            }
+        }
         Ok(out)
     }
 }
@@ -316,6 +331,23 @@ pub(crate) mod tests {
             d.backend.applied.len(),
             before,
             "a second tick changes nothing"
+        );
+    }
+
+    #[test]
+    fn non_relay_endpoint_preserves_pre_existing_host_forwarding() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.backend.inventory.forwarding = true;
+        d.tick().unwrap();
+        assert!(
+            d.backend.inventory.forwarding,
+            "linkd must not disable pre-existing host forwarding"
+        );
+        assert!(
+            !d.backend
+                .applied
+                .iter()
+                .any(|a| matches!(a, Action::SetForwarding { enabled: false }))
         );
     }
 }

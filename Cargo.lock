@@ -503,6 +503,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "link-core",
+ "link-linux",
  "link-macos",
  "tokio",
 ]

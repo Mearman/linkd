@@ -14,5 +14,8 @@ tokio = { version = "1", features = ["macros", "rt", "sync"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 link-macos = { path = "../link-macos" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+link-linux = { path = "../link-linux" }
+
 [lints]
 workspace = true

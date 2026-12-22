@@ -132,11 +132,21 @@ pub enum Action {
 /// Actions that bring the host's forwarding flag and linkd-owned routes to the desired state.
 /// Routes linkd does not own never appear in the inventory, so they are never removed.
 pub fn plan_routing(inventory: &Inventory, desired: &DesiredRouting) -> Vec<Action> {
+    plan_routing_with_ownership(inventory, desired, true)
+}
+
+/// Like [`plan_routing`], but only turns IP forwarding off when `forwarding_owned_by_linkd` is
+/// true, so pre-existing host forwarding (containers, Kubernetes, VM NAT) is preserved.
+pub fn plan_routing_with_ownership(
+    inventory: &Inventory,
+    desired: &DesiredRouting,
+    forwarding_owned_by_linkd: bool,
+) -> Vec<Action> {
     let mut actions = Vec::new();
-    if inventory.forwarding != desired.forwarding {
-        actions.push(Action::SetForwarding {
-            enabled: desired.forwarding,
-        });
+    if desired.forwarding && !inventory.forwarding {
+        actions.push(Action::SetForwarding { enabled: true });
+    } else if !desired.forwarding && inventory.forwarding && forwarding_owned_by_linkd {
+        actions.push(Action::SetForwarding { enabled: false });
     }
     for route in &inventory.routes {
         if !desired.routes.contains(route) {

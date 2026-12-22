@@ -181,9 +181,7 @@ impl LinkdUnderlayDiscovery {
             }
         }
         self.update_inventory(host_id, inventory).await;
-        if thunderbolt_up
-            && let Some(dst) = peer_id
-        {
+        if thunderbolt_up && let Some(dst) = peer_id {
             self.ingest_probe(
                 host_id,
                 dst,
@@ -210,19 +208,63 @@ impl LinkdUnderlayDiscovery {
         host_id: HostId,
     ) -> FabricResult<Vec<UnderlayPath>> {
         use link_core::reconcile::Backend;
-        let inv = link_macos::MacBackend::new(OsMacSystem)
+        let inv = link_macos::MacBackend::new(OsSystem)
             .inventory()
             .map_err(|e| FabricError::Transport(format!("macOS backend inventory: {e:?}")))?;
-        self.ingest_darwin_bridge_inventory(host_id, None, inv).await;
+        self.ingest_darwin_bridge_inventory(host_id, None, inv)
+            .await;
         self.discover_underlays(host_id).await
+    }
+
+    /// Probe live Linux direct links and `linkd`-owned routes via `link_linux::LinuxBackend`.
+    #[cfg(target_os = "linux")]
+    pub async fn probe_linux_direct_links(
+        &self,
+        host_id: HostId,
+        machine_name: &str,
+    ) -> FabricResult<Vec<UnderlayPath>> {
+        use link_core::reconcile::Backend;
+        let inv = link_linux::LinuxBackend::new(OsSystem, machine_name)
+            .inventory()
+            .map_err(|e| FabricError::Transport(format!("Linux backend inventory: {e:?}")))?;
+        self.update_inventory(host_id, inv).await;
+        self.discover_underlays(host_id).await
+    }
+
+    /// Read-only cross-platform probe returning discovered direct-link underlays and any
+    /// `linkd`-owned `/32` multi-hop transit destinations.
+    pub async fn probe_local_underlays_and_routes(
+        &self,
+        host_id: HostId,
+        machine_name: &str,
+    ) -> FabricResult<(Vec<UnderlayPath>, Vec<std::net::Ipv4Addr>)> {
+        #[cfg(target_os = "macos")]
+        let _ = machine_name;
+        #[cfg(target_os = "macos")]
+        let paths = self.probe_macos_thunderbolt_bridge(host_id).await?;
+        #[cfg(target_os = "linux")]
+        let paths = self.probe_linux_direct_links(host_id, machine_name).await?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let paths = {
+            let _ = (host_id, machine_name);
+            Vec::new()
+        };
+        let routes = self
+            .hosts
+            .lock()
+            .await
+            .get(&host_id)
+            .map(|h| h.inventory.routes.iter().map(|r| r.destination).collect())
+            .unwrap_or_default();
+        Ok((paths, routes))
     }
 }
 
-#[cfg(target_os = "macos")]
-struct OsMacSystem;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct OsSystem;
 
-#[cfg(target_os = "macos")]
-impl link_core::system::System for OsMacSystem {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl link_core::system::System for OsSystem {
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(path).ok()
     }
@@ -235,11 +277,18 @@ impl link_core::system::System for OsMacSystem {
         let Some((prog, rest)) = argv.split_first() else {
             return Err("empty command".into());
         };
-        let out = std::process::Command::new(prog)
-            .args(rest)
-            .output()
-            .map_err(|e| format!("run {prog}: {e}"))?;
+        let out = match std::process::Command::new(prog).args(rest).output() {
+            Ok(o) => o,
+            Err(e) if *prog == "nmcli" && e.kind() == std::io::ErrorKind::NotFound => {
+                // Headless Linux hosts without NetworkManager have no nmcli-managed links.
+                return Ok(String::new());
+            }
+            Err(e) => return Err(format!("run {prog}: {e}")),
+        };
         if !out.status.success() {
+            if *prog == "nmcli" {
+                return Ok(String::new());
+            }
             return Err(format!(
                 "{prog} exited with {}: {}",
                 out.status,

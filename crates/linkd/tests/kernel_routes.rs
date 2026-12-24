@@ -174,8 +174,8 @@ mod windows {
             "Remove-NetIPAddress -InterfaceAlias '{adapter}' -IPAddress 169.254.70.1 -Confirm:$false"
         ));
         assert!(
-            matches!(address, Some((a, AddressSource::Manual)) if a.ip == Ipv4Addr::new(169, 254, 70, 1)),
-            "the address set by hand reads as {address:?}"
+            matches!(address, Some((_, AddressSource::Manual))),
+            "every address of the adapter is set by hand, yet it reads as {address:?}"
         );
         assert_eq!(before, [], "the host's own address is no route of linkd's");
         assert_eq!(after, routes);

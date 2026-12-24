@@ -11,7 +11,7 @@
 
 use link_core::reconcile::Backend;
 use link_core::system::System;
-use link_core::{Action, RouteEntry};
+use link_core::{Action, RouteEntry, journal};
 use link_host::Host;
 use std::net::Ipv4Addr;
 
@@ -40,6 +40,12 @@ mod macos {
     /// Two pairs of joined virtual Ethernet interfaces, removed at the end.
     struct Cables;
 
+    fn unplug((near, far): (&str, &str)) {
+        for interface in [near, far] {
+            let _ = Host.run(&["ifconfig", interface, "destroy"]);
+        }
+    }
+
     impl Cables {
         fn plug() -> Self {
             let cables = Cables;
@@ -66,10 +72,8 @@ mod macos {
 
     impl Drop for Cables {
         fn drop(&mut self) {
-            for (near, far) in CABLES {
-                for interface in [near, far] {
-                    let _ = Host.run(&["ifconfig", interface, "destroy"]);
-                }
+            for cable in CABLES {
+                unplug(cable);
             }
         }
     }
@@ -122,6 +126,16 @@ mod macos {
         for unwanted in routes {
             backend.apply(&Action::RemoveRoute(unwanted)).unwrap();
         }
+        assert_eq!(owned(&mut backend), []);
+
+        // One cable goes with routes of both in the kernel, and the journal holds every change above.
+        for wanted in [route(near, near, first), route(far, far, second)] {
+            backend.apply(&Action::AddRoute(wanted)).unwrap();
+        }
+        let journalled = Host.read(link_macos::JOURNAL_PATH).unwrap().lines().count();
+        unplug(CABLES[0]);
+        let reverted = journal::revert(&mut Host, link_macos::JOURNAL_PATH);
+        assert_eq!(reverted, Ok(journalled));
         assert_eq!(owned(&mut backend), []);
     }
 }
@@ -177,6 +191,17 @@ mod windows {
             backend.apply(&Action::RemoveRoute(unwanted)).unwrap();
         }
         let removed = owned(&mut backend);
+        // An adapter that is gone cannot be told from one that never was. The route is refused, and
+        // its entry is in the journal because it is written first.
+        backend.apply(&Action::AddRoute(routes[0].clone())).unwrap();
+        let gone = backend.apply(&Action::AddRoute(route(near, near, "linkd-gone")));
+        let journalled = Host
+            .read(link_windows::JOURNAL_PATH)
+            .unwrap()
+            .lines()
+            .count();
+        let reverted = journal::revert(&mut Host, link_windows::JOURNAL_PATH);
+        let left = owned(&mut backend);
         powershell(&format!(
             "Remove-NetIPAddress -InterfaceAlias '{adapter}' -IPAddress 169.254.70.1 -Confirm:$false"
         ));
@@ -187,5 +212,8 @@ mod windows {
         assert_eq!(before, [], "the host's own address is no route of linkd's");
         assert_eq!(after, routes);
         assert_eq!(removed, []);
+        assert!(gone.is_err(), "there is no such adapter");
+        assert_eq!(reverted, Ok(journalled));
+        assert_eq!(left, []);
     }
 }

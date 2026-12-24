@@ -9,6 +9,10 @@
 //! default and run explicitly: `sudo cargo test -p linkd --test netns -- --ignored`.
 #![cfg(target_os = "linux")]
 
+use link_core::reconcile::Backend;
+use link_core::{Action, NextHop, RouteEntry, SpreadRoute, journal};
+use link_host::Host;
+use link_linux::LinuxBackend;
 use link_status::{NeighbourStatus, Status};
 use std::fs;
 use std::io::{Read, Write};
@@ -1035,6 +1039,95 @@ fn send(namespace: &str, to: &str) {
     );
 }
 
+#[test]
+#[ignore = "needs root, ip and unshare; creates network namespaces"]
+fn a_revert_undoes_the_older_changes_though_a_cable_has_gone_since() {
+    for role in ["revert unplugged", "revert replugged"] {
+        let output = Command::new("unshare")
+            .args(["--net", "--mount", "sh", "-c"])
+            .arg(r#"set -e; mkdir -p /var/lib/linkd; mount -t tmpfs tmpfs /var/lib/linkd; exec "$0" "$@""#)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "helper", "--nocapture"])
+            .env(ROLE, role)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{role}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Makes every kind of change linkd makes to addresses, routes and forwarding on two cables, takes
+/// one cable away and reverts. A cable that is plugged in again is a new interface, which has
+/// neither the address nor the routes of the one before it.
+fn revert_after_a_cable_went(replugged: bool) {
+    const FORWARDING: &str = "net.ipv4.ip_forward";
+    let plug = |cable: &str| {
+        let far = format!("{cable}p");
+        run(&[
+            "ip", "link", "add", cable, "type", "veth", "peer", "name", &far,
+        ]);
+        run(&["ip", "link", "set", cable, "up"]);
+        run(&["ip", "link", "set", &far, "up"]);
+    };
+    plug("stays");
+    plug("goes");
+    let before = run(&["sysctl", "-n", FORWARDING]);
+    let mut backend = LinuxBackend::new(Host, "machine");
+    let hop = |last: u8, interface: &str| NextHop {
+        via: Ipv4Addr::new(169, 254, 9, last),
+        interface: interface.to_owned(),
+    };
+    let route = |last: u8, hop: &NextHop| RouteEntry {
+        destination: Ipv4Addr::new(169, 254, 80, last),
+        via: hop.via,
+        interface: hop.interface.clone(),
+    };
+    let (stays, goes) = (hop(1, "stays"), hop(2, "goes"));
+    let spread = SpreadRoute {
+        destination: Ipv4Addr::new(169, 254, 81, 1),
+        hops: vec![stays.clone(), goes.clone()],
+    };
+    let changes = [
+        Action::SetForwarding {
+            enabled: before.trim() != "1",
+        },
+        Action::AssignLinkLocal {
+            interface: "stays".into(),
+        },
+        Action::AddRoute(route(1, &stays)),
+        Action::AssignLinkLocal {
+            interface: "goes".into(),
+        },
+        Action::AddRoute(route(2, &goes)),
+        Action::AddRoute(route(3, &goes)),
+        Action::RemoveRoute(route(3, &goes)),
+        Action::AddSpreadRoute(spread.clone()),
+        Action::RemoveSpreadRoute(spread.clone()),
+        Action::AddSpreadRoute(spread),
+    ];
+    for change in &changes {
+        backend.apply(change).unwrap();
+    }
+    assert_ne!(run(&["sysctl", "-n", FORWARDING]), before);
+    run(&["ip", "link", "del", "goes"]);
+    if replugged {
+        plug("goes");
+    }
+
+    let reverted = journal::revert(&mut Host, link_linux::JOURNAL_PATH);
+    assert_eq!(reverted, Ok(changes.len()));
+    assert_eq!(run(&["sysctl", "-n", FORWARDING]), before);
+    assert_eq!(run(&["ip", "-4", "-o", "addr", "show", "dev", "stays"]), "");
+    assert_eq!(
+        run(&["ip", "route", "show", "proto", link_linux::ROUTE_PROTOCOL]),
+        ""
+    );
+}
+
 /// The bytes an interface has sent.
 fn transmitted(namespace: &str, interface: &str) -> u64 {
     let links: Vec<serde_json::Value> = serde_json::from_str(&run(&[
@@ -1051,6 +1144,7 @@ fn helper() {
         return;
     };
     match role.split(' ').collect::<Vec<_>>().as_slice() {
+        ["revert", cable] => revert_after_a_cable_went(*cable == "replugged"),
         ["serve"] => {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap();
             for connection in listener.incoming() {

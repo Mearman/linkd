@@ -491,9 +491,14 @@ fn traffic_through_a_pair_is_spread_over_every_up_cable_only_when_marked() {
     );
     net.nodes.get_mut("A").unwrap().set_spread("B", true);
     let desired = net.nodes["A"].desired_routing();
-    assert_eq!(desired.spread.len(), 1);
-    let route = &desired.spread[0];
-    assert_eq!(route.destination, address("C", 2));
+    // C has an address on each of its cables, and every one is reached through B.
+    assert_eq!(desired.spread.len(), 2);
+    assert!(desired.spread.iter().all(|r| r.hops.len() == 2));
+    let route = desired
+        .spread
+        .iter()
+        .find(|r| r.destination == address("C", 2))
+        .unwrap();
     assert_eq!(
         route
             .hops

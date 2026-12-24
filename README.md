@@ -24,7 +24,7 @@ The formula and the Scoop manifest are written by the release workflow, so they 
 
 ## Status
 
-The planner, routing for any topology, the signed peer protocol, the probe, the revert journal and the Linux and macOS backends are tested against fixtures and in-process simulations. CI also runs real daemons in Linux network namespaces, one of them beside a real NetworkManager, and installs the macOS and Windows routes in a real kernel. Two real hosts exchanging frames, the macOS notification of a blocked accessory, and the Windows backend's view of a physical link, have not been verified on real hardware; the fixtures for a blocked accessory and for Windows are synthetic. See `docs/`.
+The planner, routing for any topology, the signed peer protocol, the probe, the revert journal and the Linux and macOS backends are tested against fixtures and in-process simulations. CI also runs real daemons in Linux network namespaces, one of them beside a real NetworkManager, and installs the macOS and Windows routes in a real kernel, where on macOS it also spreads the connections to one address over two virtual cables. Two real hosts exchanging frames, the macOS notification of a blocked accessory, and the Windows backend's view of a physical link, have not been verified on real hardware; the fixtures for a blocked accessory and for Windows are synthetic. See `docs/`.
 
 ## Licence
 

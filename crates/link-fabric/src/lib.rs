@@ -332,8 +332,17 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
                     .inventory
                     .routes
                     .iter()
-                    // A route to the neighbour's own address leads through no one.
-                    .filter(|r| r.interface == iface.name && !r.is_on_link())
+                    // A route to the neighbour's own address leads through no one, and one under a
+                    // spread route says nothing that the spread route does not.
+                    .filter(|r| {
+                        r.interface == iface.name
+                            && !r.is_on_link()
+                            && !state
+                                .inventory
+                                .spread
+                                .iter()
+                                .any(|spread| spread.destination == r.destination)
+                    })
                     .map(|r| TransitRoute {
                         destination: r.destination,
                         via: r.via,
@@ -722,6 +731,11 @@ mod tests {
         };
         for (routes, spread) in [
             (vec![route(near), route(behind)], vec![]),
+            // A host that spreads in front of its routes has both, and lists each destination once.
+            (
+                vec![route(near), route(behind)],
+                vec![spread(near), spread(behind)],
+            ),
             (
                 vec![],
                 vec![spread(near), spread(also_near), spread(behind)],

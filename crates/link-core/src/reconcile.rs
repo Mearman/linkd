@@ -50,7 +50,8 @@ pub trait Backend {
     }
 
     /// How this host can share traffic between parallel links to one neighbour, or `None` when it
-    /// cannot. Only a host that can spread per flow is given a spread route.
+    /// cannot. Only a host that can spread per flow is given a spread route. A backend may answer from
+    /// what it last read in [`Backend::inventory`].
     fn spreading(&self) -> Option<Spreading> {
         None
     }
@@ -74,6 +75,10 @@ pub enum Spreading {
     /// The kernel takes several next hops for one destination and picks one per flow, so the flows
     /// to a single address use every link.
     PerFlow,
+    /// A packet filter in front of the routes sends each new flow over one of several next hops, so the
+    /// flows to a single address use every link. It only redirects traffic that has a route, so each
+    /// destination needs one of those as well.
+    PerFlowOverRoutes,
     /// The kernel takes one next hop for a destination, so each address behind the neighbour is
     /// routed over one of the links and different addresses use different links.
     PerDestination,

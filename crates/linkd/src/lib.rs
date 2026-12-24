@@ -500,9 +500,10 @@ impl Node {
     /// the cable it belongs to: every cable uses the same link-local network, so the host's own
     /// route to that network reaches the neighbours on one cable only.
     ///
-    /// Over cables that share traffic per flow each of those addresses has a route with every cable
-    /// as a next hop. Per destination, the neighbour's own addresses stay on their cables and the
-    /// addresses behind it take the cables in turn.
+    /// Over cables that share traffic per flow each of those addresses has a spread route with every
+    /// cable as a next hop. Where that is not a route of the kernel's, or traffic is shared per
+    /// destination, there is an ordinary route too: the neighbour's own addresses stay on their cables
+    /// and the addresses behind it take the cables in turn.
     pub fn desired_routing(&self) -> DesiredRouting {
         let routing = self.routing();
         let mut next_hops: BTreeMap<&str, &str> = self
@@ -525,17 +526,19 @@ impl Node {
         for (machine, next_hop) in next_hops {
             let links = self.usable_links(next_hop);
             let hops = self.spread_hops(next_hop, &links);
-            let per_flow = self.spread.get(next_hop) == Some(&Spreading::PerFlow);
+            let spreading = self.spread.get(next_hop).filter(|_| !hops.is_empty());
             // The cheapest link; the first of equals, so a tie goes to the lowest interface name.
             let Some(best) = links.iter().min_by_key(|link| link.cost) else {
                 continue;
             };
             for destination in self.addresses_of(machine) {
-                if per_flow && !hops.is_empty() {
+                if let Some(Spreading::PerFlow | Spreading::PerFlowOverRoutes) = spreading {
                     spread.push(SpreadRoute {
                         destination,
                         hops: hops.clone(),
                     });
+                }
+                if spreading == Some(&Spreading::PerFlow) {
                     continue;
                 }
                 let own_cable = links

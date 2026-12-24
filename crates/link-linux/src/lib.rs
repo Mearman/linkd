@@ -760,7 +760,7 @@ mod tests {
     /// Captured from a DGX Spark with a Mac on the USB-C port (cdc_ncm) and an uplink on eth0.
     const IP_ADDR: &str = r#"[
       {"ifname":"lo","operstate":"UNKNOWN","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
-      {"ifname":"eth0","operstate":"UP","addr_info":[{"family":"inet","local":"10.0.0.7","prefixlen":24}]},
+      {"ifname":"eth0","operstate":"UP","addr_info":[{"family":"inet","local":"203.0.113.7","prefixlen":24}]},
       {"ifname":"enx0a1b2c3d4e5f","operstate":"UP","addr_info":[]}
     ]"#;
     const ROUTE: &str = r#"[{"dst":"default","dev":"eth0"}]"#;
@@ -1101,7 +1101,7 @@ mod tests {
     #[test]
     fn an_active_port_whose_v2_entry_has_another_address_is_diagnosed() {
         let mut backend = LinuxBackend::new(
-            connectx("0000:0000:0000:0000:0000:ffff:0a00:0001", "4: ACTIVE"),
+            connectx("0000:0000:0000:0000:0000:ffff:c000:0201", "4: ACTIVE"),
             "host-a",
         );
         let inventory = backend.inventory().unwrap();
@@ -1134,8 +1134,8 @@ mod tests {
     #[test]
     fn gids_convert_only_when_ipv4_mapped() {
         assert_eq!(
-            ipv4_from_gid("0000:0000:0000:0000:0000:ffff:c0a8:640b"),
-            Some(Ipv4Addr::new(192, 168, 100, 11))
+            ipv4_from_gid("0000:0000:0000:0000:0000:ffff:c633:640b"),
+            Some(Ipv4Addr::new(198, 51, 100, 11))
         );
         assert_eq!(
             ipv4_from_gid("fe80:0000:0000:0000:0000:0000:0000:0001"),

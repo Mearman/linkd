@@ -479,7 +479,7 @@ mod tests {
                         carrier: true,
                         address: Some((
                             Address {
-                                ip: Ipv4Addr::new(192, 168, 1, 20),
+                                ip: Ipv4Addr::new(203, 0, 113, 20),
                                 prefix: 24,
                             },
                             AddressSource::Automatic,

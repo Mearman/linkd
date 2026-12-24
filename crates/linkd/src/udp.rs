@@ -192,8 +192,8 @@ mod tests {
 
     #[test]
     fn a_macos_index_is_the_scopeid_on_the_inet6_line() {
-        // Taken from `ifconfig bridge0` on a Mac: the scopeid is hexadecimal.
-        let text = "bridge0: flags=8863<UP>\n\tinet6 fe80::1%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 10.42.0.4 netmask 0xffffff00\n";
+        // As `ifconfig bridge0` prints it on a Mac: the scopeid is hexadecimal.
+        let text = "bridge0: flags=8863<UP>\n\tinet6 fe80::1%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 192.0.2.4 netmask 0xffffff00\n";
         assert_eq!(macos_index(text), Some(13));
         assert_eq!(macos_index("no inet6 here\n"), None);
     }

@@ -722,16 +722,17 @@ mod tests {
     use link_core::reconcile::reconcile;
 
     const PORTS: &str = "Hardware Port: Ethernet Adapter (en8)\nDevice: en8\nEthernet Address: aa:bb\n\nHardware Port: Thunderbolt Bridge\nDevice: bridge0\nEthernet Address: 02:00:00:00:00:00\n\nHardware Port: Thunderbolt 1\nDevice: en1\nEthernet Address: 36:ef\n";
-    const ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 10.0.0.1\n  interface: en8\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n";
-    const IFCONFIG_MANUAL: &str = "bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 02:00:00:00:00:00\n\tinet6 fe80::1%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 10.42.0.4 netmask 0xffffff00 broadcast 10.42.0.255\n\tmember: en1 flags=3<LEARNING,DISCOVER>\n\tstatus: active\n";
+    const ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 203.0.113.1\n  interface: en8\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n";
+    const IFCONFIG_MANUAL: &str = "bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 02:00:00:00:00:00\n\tinet6 fe80::1%bridge0 prefixlen 64 secured scopeid 0xd \n\tinet 192.0.2.4 netmask 0xffffff00 broadcast 192.0.2.255\n\tmember: en1 flags=3<LEARNING,DISCOVER>\n\tstatus: active\n";
     const GETINFO_MANUAL: &str =
-        "Manual Configuration\nIP address: 10.42.0.4\nSubnet mask: 255.255.255.0\nRouter: (null)\n";
+        "Manual Configuration\nIP address: 192.0.2.4\nSubnet mask: 255.255.255.0\nRouter: (null)\n";
     const PROFILE: &str = r#"{"SPThunderboltDataType":[
       {"_name":"thunderboltusb4_bus_2","receptacle_1_tag":{"current_speed_key":"Up to 40 Gb/s","receptacle_status_key":"receptacle_no_devices_connected"}},
       {"_name":"thunderboltusb4_bus_1","receptacle_1_tag":{"current_speed_key":"40 Gb/s","receptacle_status_key":"receptacle_connected"}}]}"#;
 
-    /// Real `netstat` rows from a Mac, plus one linkd-style host route through a link-local gateway.
-    const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            10.0.0.1           UGScg                 en8       \n10/16              link#27            UCS                   en8      !\n10.0.0.1/32        link#27            UCS                   en8      !\n169.254.9.3        169.254.1.1        UGHS              bridge0       \n";
+    /// Rows as `netstat` prints them on a Mac, with addresses for documentation, plus one linkd-style
+    /// host route through a link-local gateway.
+    const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            203.0.113.1        UGScg                 en8       \n203.0.113          link#27            UCS                   en8      !\n203.0.113.1/32     link#27            UCS                   en8      !\n169.254.9.3        169.254.1.1        UGHS              bridge0       \n";
 
     /// Real `ioreg -r -c IOPort -d 1 -l -w0` output from an Apple silicon laptop on macOS 27, cut to
     /// the properties that describe the port and its approval (identifiers removed): a USB-C port
@@ -908,7 +909,7 @@ mod tests {
         assert_eq!(bridge.speed_mbps, Some(40_000));
         assert!(!bridge.default_route, "the default route is on en8");
         let (addr, source) = bridge.address.unwrap();
-        assert_eq!((addr.ip, addr.prefix), (Ipv4Addr::new(10, 42, 0, 4), 24));
+        assert_eq!((addr.ip, addr.prefix), (Ipv4Addr::new(192, 0, 2, 4), 24));
         assert_eq!(source, AddressSource::Manual);
     }
 
@@ -922,7 +923,7 @@ mod tests {
     fn an_unaddressed_active_bridge_is_set_to_dhcp_for_link_local() {
         let mut fake = Fake::manual();
         fake.ifconfig = IFCONFIG_MANUAL.replace(
-            "\tinet 10.42.0.4 netmask 0xffffff00 broadcast 10.42.0.255\n",
+            "\tinet 192.0.2.4 netmask 0xffffff00 broadcast 192.0.2.255\n",
             "",
         );
         fake.getinfo = "DHCP Configuration\nIP address: none\n".into();
@@ -1143,7 +1144,7 @@ mod tests {
 
     // SYNTHETIC `ifconfig` text for a wired adapter: the status and inet lines this backend reads.
     const ACTIVE_NO_ADDRESS: &str = "en9: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 00:11:22:33:44:55\n\tstatus: active\n";
-    const ACTIVE_WITH_ADDRESS: &str = "en9: flags=8863<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\tstatus: active\n";
+    const ACTIVE_WITH_ADDRESS: &str = "en9: flags=8863<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\tinet 203.0.113.5 netmask 0xffffff00 broadcast 203.0.113.255\n\tstatus: active\n";
     const INACTIVE: &str =
         "en9: flags=8823<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\tstatus: inactive\n";
 

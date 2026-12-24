@@ -1,10 +1,12 @@
 name: ci
 
 # The backends are cfg-gated per operating system, so every check runs on each of them.
+#
+# A push to main runs these jobs through the release workflow, which calls this file and cuts
+# nothing until every job here has passed for that commit.
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read

@@ -3,19 +3,17 @@
 //! Starting this configures network interfaces and joins multicast groups on a real host, so it is
 //! never run from tests.
 
-use link_core::probe::Sample;
-use link_core::reconcile::Backend;
 use link_core::system::System;
 use link_host::Host;
 use linkd::Node;
 use linkd::config::Config;
-use linkd::daemon::{Daemon, Prober};
+use linkd::daemon::{CarrierProber, Daemon};
 use linkd::runtime::{Clock, Runtime};
-use linkd::udp::UdpTransport;
 #[cfg(target_os = "linux")]
 use linkd::udp::linux_index;
 #[cfg(target_os = "macos")]
 use linkd::udp::macos_index;
+use linkd::udp::{InterfaceIndex, UdpTransport};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -27,17 +25,26 @@ impl Clock for Monotonic {
     }
 }
 
-/// Liveness only: a neighbour is reachable while the interface has a peer present, measured at the
-/// interface's negotiated speed when the backend reports one. It does not run a throughput test.
-struct CarrierProber {
-    speeds: std::collections::BTreeMap<String, (bool, u32)>,
-}
+/// The kernel index of an interface on this host, read each time it is asked because an interface
+/// that is unplugged and plugged in again gets a new one.
+struct HostIndex(Host);
 
-impl Prober for CarrierProber {
-    fn probe(&mut self, interface: &str, _peer: &str) -> Sample {
-        match self.speeds.get(interface) {
-            Some(&(true, mbps)) => Sample::Reached { mbps },
-            _ => Sample::Lost,
+impl InterfaceIndex for HostIndex {
+    fn index(&mut self, interface: &str) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_index(&self.0, interface)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.0
+                .run(&["ifconfig", interface])
+                .ok()
+                .and_then(|text| macos_index(&text))
+        }
+        #[cfg(windows)]
+        {
+            link_windows::adapter_index(&mut self.0, interface).ok()
         }
     }
 }
@@ -82,38 +89,25 @@ fn start() -> Result<(), String> {
     .with_seq_floor(u64::try_from(epoch_ms).map_err(|e| format!("clock: {e}"))?);
 
     #[cfg(target_os = "macos")]
-    let mut backend = link_macos::MacBackend::new(Host);
+    let backend = link_macos::MacBackend::new(Host);
     #[cfg(target_os = "linux")]
-    let mut backend = link_linux::LinuxBackend::new(Host, config.machine.clone());
+    let backend = link_linux::LinuxBackend::new(Host, config.machine.clone());
     #[cfg(windows)]
-    let mut backend = link_windows::WindowsBackend::new(Host);
+    let backend = link_windows::WindowsBackend::new(Host);
 
-    let inventory = backend.inventory().map_err(|e| e.0)?;
-    let mut indexed = Vec::new();
-    let mut speeds = std::collections::BTreeMap::new();
-    for interface in inventory.interfaces.iter().filter(|i| i.medium.is_some()) {
-        #[cfg(target_os = "linux")]
-        let index = linux_index(&host, &interface.name);
-        #[cfg(target_os = "macos")]
-        let index = Host
-            .clone()
-            .run(&["ifconfig", &interface.name])
-            .ok()
-            .and_then(|text| macos_index(&text));
-        #[cfg(windows)]
-        let index = link_windows::adapter_index(&mut Host.clone(), &interface.name).ok();
-        let index = index.ok_or(format!("{}: no interface index", interface.name))?;
-        indexed.push((interface.name.clone(), index));
-        speeds.insert(
-            interface.name.clone(),
-            (interface.carrier, interface.speed_mbps.unwrap_or(1_000)),
-        );
-    }
-    let transport = UdpTransport::open(&indexed).map_err(|e| format!("transport: {e}"))?;
-    let daemon = Daemon::new(node, backend, CarrierProber { speeds });
+    let transport = UdpTransport::open(HostIndex(Host)).map_err(|e| format!("transport: {e}"))?;
+    let daemon = Daemon::new(node, backend, CarrierProber::default());
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);
+    let mut reported = Vec::new();
     loop {
         runtime.step().map_err(|e| e.0)?;
+        // An interface the transport cannot serve is retried every tick, so say so once per change.
+        if runtime.transport_failures() != reported.as_slice() {
+            reported = runtime.transport_failures().to_vec();
+            for failure in &reported {
+                eprintln!("linkd: {failure}");
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }

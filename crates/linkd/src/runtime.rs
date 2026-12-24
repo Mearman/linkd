@@ -12,6 +12,12 @@ pub trait Transport {
     fn send(&mut self, interface: &str, bytes: &[u8]);
     /// The next received frame and the interface it arrived on, without blocking.
     fn recv(&mut self) -> Option<(String, Vec<u8>)>;
+
+    /// Makes the transport serve exactly `interfaces`, and returns why any could not be served. An
+    /// in-memory transport serves whatever it is given.
+    fn sync(&mut self, _interfaces: &[String]) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A monotonic millisecond clock.
@@ -25,6 +31,7 @@ pub struct Runtime<B: Backend, P: Prober, T: Transport, C: Clock> {
     clock: C,
     interval_ms: u64,
     next_tick_ms: u64,
+    transport_failures: Vec<String>,
 }
 
 impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
@@ -37,7 +44,13 @@ impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
             clock,
             interval_ms,
             next_tick_ms,
+            transport_failures: Vec::new(),
         }
+    }
+
+    /// Why the transport could not serve an interface the daemon wants, as of the last tick.
+    pub fn transport_failures(&self) -> &[String] {
+        &self.transport_failures
     }
 
     pub fn daemon(&self) -> &Daemon<B, P> {
@@ -61,6 +74,7 @@ impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
         if now >= self.next_tick_ms {
             self.next_tick_ms = now + self.interval_ms;
             let out = self.daemon.tick()?;
+            self.transport_failures = self.transport.sync(self.daemon.node().interfaces());
             self.flush(out);
         }
         Ok(())
@@ -84,6 +98,8 @@ mod tests {
     struct Cable {
         inbox: Queue,
         peer_inbox: Queue,
+        synced: Rc<RefCell<Vec<Vec<String>>>>,
+        refuses: Vec<String>,
     }
 
     impl Transport for Cable {
@@ -94,6 +110,10 @@ mod tests {
         }
         fn recv(&mut self) -> Option<(String, Vec<u8>)> {
             self.inbox.borrow_mut().pop_front()
+        }
+        fn sync(&mut self, interfaces: &[String]) -> Vec<String> {
+            self.synced.borrow_mut().push(interfaces.to_vec());
+            self.refuses.clone()
         }
     }
 
@@ -112,10 +132,14 @@ mod tests {
             Cable {
                 inbox: a.clone(),
                 peer_inbox: b.clone(),
+                synced: Rc::default(),
+                refuses: Vec::new(),
             },
             Cable {
                 inbox: b,
                 peer_inbox: a,
+                synced: Rc::default(),
+                refuses: Vec::new(),
             },
         )
     }
@@ -194,5 +218,28 @@ mod tests {
         a.step().unwrap();
         assert_eq!(a.next_tick_ms, 1_000, "no tick was taken at 500 ms");
         assert_eq!(ticks_after_first, 0);
+    }
+
+    #[test]
+    fn every_tick_makes_the_transport_serve_the_interfaces_the_daemon_wants() {
+        let clock = Manual(Rc::new(Cell::new(0)));
+        let (mut ca, _cb) = pair();
+        ca.refuses = vec!["bridge0: no interface index".into()];
+        let synced = ca.synced.clone();
+        let mut a = runtime(
+            "A",
+            1,
+            ("B", 2),
+            Ipv4Addr::new(169, 254, 1, 1),
+            ca,
+            clock.clone(),
+        );
+        assert!(a.transport_failures().is_empty());
+        a.step().unwrap();
+        assert_eq!(*synced.borrow(), vec![vec!["bridge0".to_owned()]]);
+        assert_eq!(a.transport_failures(), ["bridge0: no interface index"]);
+        clock.0.set(500);
+        a.step().unwrap();
+        assert_eq!(synced.borrow().len(), 1, "no tick, no sync");
     }
 }

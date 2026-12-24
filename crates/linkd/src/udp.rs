@@ -40,24 +40,64 @@ pub fn macos_index(ifconfig: &str) -> Option<u32> {
     u32::from_str_radix(scope.trim_start_matches("0x"), 16).ok()
 }
 
-pub struct UdpTransport {
+/// Resolves an interface name to the kernel index its link-local scope id carries. A name that
+/// resolves to nothing is an interface that is not there, which the transport reports.
+pub trait InterfaceIndex {
+    fn index(&mut self, interface: &str) -> Option<u32>;
+}
+
+/// What bringing the set of joined interfaces to the wanted set takes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// Interfaces to join, or to join again because their index changed.
+    pub join: Vec<(String, u32)>,
+    /// Interfaces no longer wanted, or whose index changed, to leave first.
+    pub leave: Vec<(String, u32)>,
+    /// Wanted interfaces that have no index.
+    pub unresolved: Vec<String>,
+}
+
+/// Compares what is joined with what is wanted, each wanted interface paired with its index now.
+pub fn plan_sync(joined: &BTreeMap<String, u32>, wanted: &[(String, Option<u32>)]) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+    for (name, index) in wanted {
+        match (index, joined.get(name)) {
+            (None, _) => plan.unresolved.push(name.clone()),
+            (Some(now), Some(then)) if now == then => {}
+            (Some(now), then) => {
+                if let Some(then) = then {
+                    plan.leave.push((name.clone(), *then));
+                }
+                plan.join.push((name.clone(), *now));
+            }
+        }
+    }
+    for (name, index) in joined {
+        if !wanted.iter().any(|(wanted_name, _)| wanted_name == name) {
+            plan.leave.push((name.clone(), *index));
+        }
+    }
+    plan
+}
+
+pub struct UdpTransport<I: InterfaceIndex> {
     socket: UdpSocket,
-    by_name: BTreeMap<String, u32>,
+    indexer: I,
+    joined: BTreeMap<String, u32>,
     by_index: BTreeMap<u32, String>,
 }
 
-impl UdpTransport {
-    /// Opens the shared socket, non-blocking, and joins the group on each named interface.
-    pub fn open(interfaces: &[(String, u32)]) -> std::io::Result<Self> {
+impl<I: InterfaceIndex> UdpTransport<I> {
+    /// Opens the shared socket, non-blocking. It serves no interface until [`Transport::sync`]
+    /// names some.
+    pub fn open(indexer: I) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0))?;
         socket.set_nonblocking(true)?;
-        for (_, index) in interfaces {
-            socket.join_multicast_v6(&GROUP, *index)?;
-        }
         Ok(Self {
             socket,
-            by_name: interfaces.iter().cloned().collect(),
-            by_index: interfaces.iter().map(|(n, i)| (*i, n.clone())).collect(),
+            indexer,
+            joined: BTreeMap::new(),
+            by_index: BTreeMap::new(),
         })
     }
 
@@ -70,9 +110,39 @@ impl UdpTransport {
     }
 }
 
-impl Transport for UdpTransport {
+impl<I: InterfaceIndex> Transport for UdpTransport<I> {
+    fn sync(&mut self, interfaces: &[String]) -> Vec<String> {
+        let wanted: Vec<(String, Option<u32>)> = interfaces
+            .iter()
+            .map(|name| (name.clone(), self.indexer.index(name)))
+            .collect();
+        let plan = plan_sync(&self.joined, &wanted);
+        let mut failures: Vec<String> = plan
+            .unresolved
+            .iter()
+            .map(|name| format!("{name}: no interface index"))
+            .collect();
+        for (name, index) in plan.leave {
+            // The kernel already dropped the membership of an interface that disappeared, so a
+            // failed leave says nothing the next join does not.
+            let _ = self.socket.leave_multicast_v6(&GROUP, index);
+            self.joined.remove(&name);
+            self.by_index.remove(&index);
+        }
+        for (name, index) in plan.join {
+            match self.socket.join_multicast_v6(&GROUP, index) {
+                Ok(()) => {
+                    self.joined.insert(name.clone(), index);
+                    self.by_index.insert(index, name);
+                }
+                Err(e) => failures.push(format!("{name}: join the multicast group: {e}")),
+            }
+        }
+        failures
+    }
+
     fn send(&mut self, interface: &str, bytes: &[u8]) {
-        if let Some(&index) = self.by_name.get(interface) {
+        if let Some(&index) = self.joined.get(interface) {
             // A send that fails (the link just went away) is the same as a frame lost on the
             // wire; the hello and probe cycle recovers or marks the link down.
             let _ = self
@@ -131,9 +201,16 @@ mod tests {
     #[test]
     fn a_frame_is_attributed_by_the_scope_of_its_source_and_unknown_scopes_are_ignored() {
         // Loopback: a socket on an ephemeral port, no multicast join, so nothing leaves the host.
+        struct Nothing;
+        impl InterfaceIndex for Nothing {
+            fn index(&mut self, _: &str) -> Option<u32> {
+                None
+            }
+        }
         let transport = UdpTransport {
             socket: UdpSocket::bind("[::1]:0").unwrap(),
-            by_name: Map::from([("bridge0".into(), 13)]),
+            indexer: Nothing,
+            joined: Map::from([("bridge0".into(), 13)]),
             by_index: Map::from([(13, "bridge0".into())]),
         };
         let known = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 0, 13));
@@ -141,5 +218,33 @@ mod tests {
         assert_eq!(transport.attribute(known), Some("bridge0".into()));
         assert_eq!(transport.attribute(unknown), None);
         assert_eq!(transport.attribute("127.0.0.1:9".parse().unwrap()), None);
+    }
+
+    fn wanted(items: &[(&str, Option<u32>)]) -> Vec<(String, Option<u32>)> {
+        items.iter().map(|(n, i)| ((*n).to_owned(), *i)).collect()
+    }
+
+    #[test]
+    fn a_sync_joins_what_is_new_leaves_what_is_gone_and_reports_what_has_no_index() {
+        let joined = Map::from([("old".to_owned(), 3), ("kept".to_owned(), 4)]);
+        let plan = plan_sync(
+            &joined,
+            &wanted(&[("kept", Some(4)), ("new", Some(9)), ("ghost", None)]),
+        );
+        assert_eq!(plan.join, vec![("new".to_owned(), 9)]);
+        assert_eq!(plan.leave, vec![("old".to_owned(), 3)]);
+        assert_eq!(plan.unresolved, vec!["ghost".to_owned()]);
+    }
+
+    #[test]
+    fn an_interface_recreated_under_the_same_name_is_joined_again_on_its_new_index() {
+        let joined = Map::from([("enx1".to_owned(), 7)]);
+        let plan = plan_sync(&joined, &wanted(&[("enx1", Some(12))]));
+        assert_eq!(plan.leave, vec![("enx1".to_owned(), 7)]);
+        assert_eq!(plan.join, vec![("enx1".to_owned(), 12)]);
+        assert_eq!(
+            plan_sync(&joined, &wanted(&[("enx1", Some(7))])),
+            SyncPlan::default()
+        );
     }
 }

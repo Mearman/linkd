@@ -8,11 +8,48 @@
 use crate::{Node, Send};
 use link_core::probe::{Health, Sample};
 use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
+use link_core::{Diagnosis, Inventory};
 use std::collections::BTreeMap;
 
 /// Measures one link to one peer.
 pub trait Prober {
+    /// Told the inventory at the start of every tick, before any probe, so a prober follows the
+    /// carrier and speed of each interface as they change.
+    fn observe(&mut self, _inventory: &Inventory) {}
+
     fn probe(&mut self, interface: &str, peer: &str) -> Sample;
+}
+
+/// Liveness only: a neighbour is reachable while the interface has a peer present, measured at the
+/// interface's negotiated speed when the backend reports one. It does not run a throughput test.
+#[derive(Default)]
+pub struct CarrierProber {
+    links: BTreeMap<String, (bool, u32)>,
+}
+
+/// The speed assumed for an interface whose backend cannot read it, in Mbit/s.
+pub const UNKNOWN_SPEED_MBPS: u32 = 1_000;
+
+impl Prober for CarrierProber {
+    fn observe(&mut self, inventory: &Inventory) {
+        self.links = inventory
+            .interfaces
+            .iter()
+            .map(|i| {
+                (
+                    i.name.clone(),
+                    (i.carrier, i.speed_mbps.unwrap_or(UNKNOWN_SPEED_MBPS)),
+                )
+            })
+            .collect();
+    }
+
+    fn probe(&mut self, interface: &str, _peer: &str) -> Sample {
+        match self.links.get(interface) {
+            Some(&(true, mbps)) => Sample::Reached { mbps },
+            _ => Sample::Lost,
+        }
+    }
 }
 
 /// Ticks between refreshes of this machine's own advert. A peer that restarted or joined late
@@ -32,6 +69,7 @@ pub struct Daemon<B: Backend, P: Prober> {
     health: BTreeMap<(String, String), Health>,
     ticks: u64,
     forwarding_owned: bool,
+    diagnoses: Vec<Diagnosis>,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -43,7 +81,13 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             health: BTreeMap::new(),
             ticks: 0,
             forwarding_owned: false,
+            diagnoses: Vec::new(),
         }
+    }
+
+    /// What the last tick found wrong and could not fix.
+    pub fn diagnoses(&self) -> &[Diagnosis] {
+        &self.diagnoses
     }
 
     pub fn node(&self) -> &Node {
@@ -59,17 +103,36 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
     /// and apply routing. Fails at the first backend error, so a partial round is never reported
     /// as complete.
     pub fn tick(&mut self) -> Result<Vec<Send>, BackendError> {
-        reconcile(&mut self.backend)?;
-        for interface in self.backend.inventory()?.interfaces {
-            if interface.medium.is_none() || !interface.carrier {
-                continue;
-            }
+        self.diagnoses = reconcile(&mut self.backend)?.diagnoses;
+        let inventory = self.backend.inventory()?;
+        self.prober.observe(&inventory);
+        let mut out = Vec::new();
+        // The interfaces follow the host: a cable plugged in later is joined, and one that went
+        // away or stopped being a direct link is dropped with its neighbours.
+        let links: Vec<_> = inventory
+            .interfaces
+            .iter()
+            .filter(|i| i.medium.is_some() && i.carrier)
+            .collect();
+        let gone: Vec<String> = self
+            .node
+            .interfaces()
+            .iter()
+            .filter(|name| !links.iter().any(|i| &i.name == *name))
+            .cloned()
+            .collect();
+        for name in gone {
+            out.extend(self.node.drop_interface(&name));
+            self.health.retain(|(interface, _), _| *interface != name);
+        }
+        for interface in links {
             self.node.add_interface(interface.name.clone());
-            if let Some((address, _)) = interface.address {
-                self.node.set_address(interface.name, address.ip);
+            match interface.address {
+                Some((address, _)) => self.node.set_address(interface.name.clone(), address.ip),
+                None => self.node.clear_address(&interface.name),
             }
         }
-        let mut out = self.node.hellos();
+        out.extend(self.node.hellos());
         self.node.age();
         for (interface, peer) in self.node.neighbours() {
             // A healthy neighbour's hello arrives between ticks, so it reads 1 here after one tick.
@@ -349,5 +412,107 @@ pub(crate) mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::SetForwarding { enabled: false }))
         );
+    }
+
+    fn second_link() -> Interface {
+        Interface {
+            name: "enx1".into(),
+            medium: Some(Medium::UsbNcm),
+            carrier: true,
+            address: Some((
+                Address {
+                    ip: Ipv4Addr::new(169, 254, 7, 1),
+                    prefix: 16,
+                },
+                AddressSource::Automatic,
+            )),
+            default_route: false,
+            speed_mbps: Some(10_000),
+            manager_owned: false,
+        }
+    }
+
+    fn hellos_on(sends: &[Send], interface: &str) -> usize {
+        sends.iter().filter(|s| s.interface == interface).count()
+    }
+
+    #[test]
+    fn a_cable_plugged_in_after_start_is_joined_on_the_next_tick() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        assert_eq!(hellos_on(&d.tick().unwrap(), "enx1"), 0);
+        d.backend.inventory.interfaces.push(second_link());
+        assert_eq!(hellos_on(&d.tick().unwrap(), "enx1"), 1);
+        assert_eq!(d.node().interfaces(), ["bridge0", "enx1"]);
+    }
+
+    #[test]
+    fn an_interface_that_loses_its_carrier_is_dropped_with_its_neighbours() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        assert_eq!(d.node().neighbours().len(), 1);
+        d.backend.inventory.interfaces[0].carrier = false;
+        let out = d.tick().unwrap();
+        assert!(d.node().neighbours().is_empty());
+        assert!(d.node().interfaces().is_empty());
+        assert_eq!(hellos_on(&out, "bridge0"), 0, "no hello on a dead cable");
+        // It comes back with the cable, and the neighbour is heard again.
+        d.backend.inventory.interfaces[0].carrier = true;
+        assert_eq!(hellos_on(&d.tick().unwrap(), "bridge0"), 1);
+        d.receive("bridge0", &hello_from_b(2));
+        assert_eq!(d.node().neighbours().len(), 1);
+    }
+
+    #[test]
+    fn an_interface_that_stops_being_a_direct_link_is_dropped_though_its_carrier_stays() {
+        // A lease or the network manager took the NIC: the backend now reports no medium.
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        d.backend.inventory.interfaces[0].medium = None;
+        d.tick().unwrap();
+        assert!(d.node().interfaces().is_empty());
+        assert!(d.node().neighbours().is_empty());
+    }
+
+    #[test]
+    fn the_cost_follows_the_speed_the_backend_reports_now() {
+        let mut d = daemon_with_carrier_prober();
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        d.backend.inventory.interfaces[0].speed_mbps = Some(1_000);
+        for seq in 2..4 {
+            d.tick().unwrap();
+            d.receive("bridge0", &hello_from_b(seq));
+        }
+        assert_eq!(
+            d.node().direct[&("bridge0".to_owned(), "B".to_owned())].cost,
+            link_core::probe::cost_for(1_000)
+        );
+    }
+
+    fn daemon_with_carrier_prober() -> Daemon<Host, CarrierProber> {
+        let node = Node::new("A", key(1), [("B".to_owned(), key(2).verifying_key())]);
+        let mut host = host(Ipv4Addr::new(169, 254, 1, 1));
+        host.inventory.interfaces[0].speed_mbps = Some(40_000);
+        Daemon::new(node, host, CarrierProber::default())
+    }
+
+    #[test]
+    fn an_interface_whose_address_is_gone_is_advertised_without_one() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.tick().unwrap();
+        d.backend.inventory.interfaces[0].address = None;
+        let out = d.tick().unwrap();
+        let mut verifier = link_proto::Verifier::default();
+        verifier.pin("A", key(1).verifying_key());
+        let hello = out
+            .iter()
+            .find_map(|s| match verifier.open(&s.bytes) {
+                Ok(Message::Hello(h)) => Some(h),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hello.address, None);
     }
 }

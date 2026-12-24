@@ -513,10 +513,9 @@ mod tests {
       {"Name":"Ethernet","InterfaceDescription":"Intel(R) Ethernet Connection","ifIndex":5,"Status":"Up","LinkSpeed":"1 Gbps","PhysicalMediaType":"802.3"},
       {"Name":"Ethernet 3","InterfaceDescription":"Thunderbolt(TM) Networking","ifIndex":9,"Status":"Up","LinkSpeed":"40 Gbps","PhysicalMediaType":"802.3"},
       {"Name":"Ethernet 4","InterfaceDescription":"Microsoft USB NCM Adapter","ifIndex":12,"Status":"Up","LinkSpeed":"480 Mbps","PhysicalMediaType":"802.3"}]"#;
-    const ADDRESSES: &str =
-        r#"[{"InterfaceIndex":5,"IPAddress":"10.0.0.7","PrefixLength":24,"PrefixOrigin":"Dhcp"}]"#;
+    const ADDRESSES: &str = r#"[{"InterfaceIndex":5,"IPAddress":"203.0.113.7","PrefixLength":24,"PrefixOrigin":"Dhcp"}]"#;
     const DEFAULTS: &str =
-        r#"[{"DestinationPrefix":"0.0.0.0/0","NextHop":"10.0.0.1","InterfaceIndex":5}]"#;
+        r#"[{"DestinationPrefix":"0.0.0.0/0","NextHop":"203.0.113.1","InterfaceIndex":5}]"#;
     const OWNED: &str =
         r#"[{"DestinationPrefix":"169.254.9.9/32","NextHop":"169.254.1.1","InterfaceIndex":9}]"#;
     const IPIF: &str = r#"[{"InterfaceIndex":9,"Forwarding":"Disabled"},{"InterfaceIndex":12,"Forwarding":"Disabled"}]"#;
@@ -684,7 +683,7 @@ mod tests {
             .medium
     }
 
-    const REAL_ADDRESS: &str = r#"{"InterfaceIndex":20,"IPAddress":"192.168.1.9","PrefixLength":24,"PrefixOrigin":"Dhcp"}"#;
+    const REAL_ADDRESS: &str = r#"{"InterfaceIndex":20,"IPAddress":"203.0.113.9","PrefixLength":24,"PrefixOrigin":"Dhcp"}"#;
     const APIPA: &str = r#"{"InterfaceIndex":20,"IPAddress":"169.254.4.4","PrefixLength":16,"PrefixOrigin":"WellKnown"}"#;
 
     #[test]

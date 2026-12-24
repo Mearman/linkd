@@ -409,7 +409,7 @@ mod tests {
         let mut i = link("bridge0", Medium::Thunderbolt);
         i.address = Some((
             Address {
-                ip: Ipv4Addr::new(10, 42, 0, 2),
+                ip: Ipv4Addr::new(192, 0, 2, 2),
                 prefix: 24,
             },
             AddressSource::Manual,
@@ -422,7 +422,7 @@ mod tests {
         let mut i = link("bridge0", Medium::Thunderbolt);
         i.address = Some((
             Address {
-                ip: Ipv4Addr::new(10, 42, 0, 2),
+                ip: Ipv4Addr::new(192, 0, 2, 2),
                 prefix: 24,
             },
             AddressSource::Automatic,
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn an_active_roce_port_without_a_v2_entry_for_the_address_is_diagnosed() {
-        let inv = rdma_inventory("ACTIVE", true, vec![Ipv4Addr::new(10, 0, 0, 1)]);
+        let inv = rdma_inventory("ACTIVE", true, vec![Ipv4Addr::new(192, 0, 2, 1)]);
         assert_eq!(
             plan(&inv).diagnoses,
             vec![Diagnosis::RdmaAddressMissing {

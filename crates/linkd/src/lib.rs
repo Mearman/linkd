@@ -286,8 +286,13 @@ impl Node {
         self.advertise()
     }
 
-    /// Handles one received frame and returns what to send in response.
+    /// Handles one received frame and returns what to send in response. A frame from an interface this
+    /// node no longer has, which was still waiting when the interface went, is dropped: it says
+    /// nothing about what is on the next cable.
     pub fn receive(&mut self, interface: &str, bytes: &[u8]) -> Vec<Send> {
+        if !self.interfaces.iter().any(|i| i == interface) {
+            return Vec::new();
+        }
         let message = match self.verifier.open(bytes) {
             Ok(message) => message,
             Err(reject) => {

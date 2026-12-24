@@ -1,13 +1,13 @@
 {
-    "version": "0.9.0",
+    "version": "0.10.0",
     "description": "Configures, troubleshoots and maintains direct Thunderbolt, USB and LAN links between machines",
     "homepage": "https://github.com/Mearman/linkd",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Mearman/linkd/releases/download/v0.9.0/linkd-v0.9.0-x86_64-pc-windows-msvc.zip",
-            "hash": "a280ec4c6baf073c187408485db0b34469b61d5d4f64532f695efb0fdde74119",
-            "extract_dir": "linkd-v0.9.0-x86_64-pc-windows-msvc"
+            "url": "https://github.com/Mearman/linkd/releases/download/v0.10.0/linkd-v0.10.0-x86_64-pc-windows-msvc.zip",
+            "hash": "4cfc7bc32be3ef3bf0707e71e0bf53a03169d25f3cff414a8b39f4bc1e489b30",
+            "extract_dir": "linkd-v0.10.0-x86_64-pc-windows-msvc"
         }
     },
     "bin": ["linkd.exe", "linkctl.exe"]

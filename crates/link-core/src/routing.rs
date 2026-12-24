@@ -3,6 +3,7 @@
 //! Each machine advertises its direct links; [`routes`] turns the combined graph into the next hop
 //! for every machine that is not directly cabled, and names the machines that must forward traffic.
 
+use crate::probe::LAN_COST;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
@@ -146,8 +147,9 @@ fn shortest_paths<'a>(
 
 /// Computes least-cost routes for every ordered pair that has no direct up link.
 ///
-/// A direct up link is always used for its own pair, even when a relayed path is cheaper, so
-/// adjacent machines never depend on a third. Where several paths cost the same, one is chosen by
+/// A direct up cable is always used for its own pair, even when a relayed path is cheaper, so
+/// adjacent machines never depend on a third. A LAN link (cost of at least [`LAN_COST`]) is the
+/// exception: it is the fallback for a pair, and a cabled path between them is preferred. Where several paths cost the same, one is chosen by
 /// a stable hash of the source and destination over the sorted path set: every machine picks the
 /// same path for a pair, and different pairs spread over the relays without any coordination.
 /// Pairs with no path are omitted.
@@ -194,7 +196,11 @@ pub fn routes(links: &[DirectLink]) -> Routing {
             }
         }
         for &to in adjacency.keys() {
-            if to == from || adjacency[from].contains_key(to) || !dist.contains_key(to) {
+            // A cabled adjacency is used as it is, even when a relayed path is cheaper. A LAN
+            // adjacency is only a fallback: it is a direct link for its pair only while no cable
+            // path beats it, and a pair it joins still needs a route to the peer's other addresses.
+            let cabled = adjacency[from].get(to).is_some_and(|&cost| cost < LAN_COST);
+            if to == from || cabled || !dist.contains_key(to) {
                 continue;
             }
             let mut paths = shortest_paths(to, from, &preds);
@@ -245,6 +251,37 @@ mod tests {
         assert!(route.path == ["B", "A", "D"] || route.path == ["B", "C", "D"]);
         assert_eq!(route.next_hop, route.path[1]);
         assert!(find(&r, "A", "B").is_none(), "adjacent pairs need no route");
+    }
+
+    #[test]
+    fn a_lan_link_joins_a_pair_no_cable_reaches_and_a_cable_path_beats_it() {
+        let lan = LAN_COST + 1;
+        // A and C share only a LAN, so A reaches C over it.
+        let only_lan = routes(&graph(&[("A", "B", 1), ("A", "C", lan)]));
+        let route = find(&only_lan, "A", "C").expect("a LAN-only pair is routed");
+        assert_eq!(route.path, ["A", "C"]);
+        assert_eq!(route.next_hop, "C");
+        // The hop itself needs no relay; only B reaching C through A makes A one.
+        assert_eq!(only_lan.forwarders, BTreeSet::from(["A".to_owned()]));
+        // Cabled A-B-C with the same LAN across A and C: the cable path wins, and B relays.
+        let both = routes(&graph(&[("A", "B", 1), ("B", "C", 1), ("A", "C", lan)]));
+        let route = find(&both, "A", "C").expect("A reaches C");
+        assert_eq!(route.path, ["A", "B", "C"]);
+        assert!(both.forwarders.contains("B"));
+    }
+
+    #[test]
+    fn a_cabled_pair_is_adjacent_whether_or_not_a_lan_also_joins_it() {
+        let r = routes(&graph(&[("A", "B", 1), ("A", "B", LAN_COST + 1)]));
+        assert!(
+            find(&r, "A", "B").is_none(),
+            "the cable makes them adjacent"
+        );
+        let r = routes(&graph(&[("A", "B", 100), ("A", "C", 1), ("C", "B", 1)]));
+        assert!(
+            find(&r, "A", "B").is_none(),
+            "a cable stays direct even when a relayed path is cheaper"
+        );
     }
 
     #[test]

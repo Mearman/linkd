@@ -5,7 +5,7 @@
 //! against captured output without touching a machine.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Undo};
 use link_core::system::System;
 use link_core::{
     Action, Address, AddressSource, Interface, Inventory, Medium, RdmaPort, RouteEntry,
@@ -40,9 +40,17 @@ struct IpRouteEntry {
     dev: Option<String>,
 }
 
+/// The commands the inventory runs, shared with the capture so a capture is the inventory's exact input.
+const IP_ADDR: &[&str] = &["ip", "-j", "addr"];
+const IP_ROUTE_DEFAULT: &[&str] = &["ip", "-j", "route", "show", "default"];
+const NMCLI_DEVICES: &[&str] = &["nmcli", "-t", "-f", "DEVICE,STATE", "device"];
+const SYSCTL_FORWARD: &[&str] = &["sysctl", "-n", "net.ipv4.ip_forward"];
+
 /// The kernel routing protocol number linkd tags its routes with, so it can list and remove its
 /// own routes and never touch anyone else's.
 pub const ROUTE_PROTOCOL: &str = "99";
+
+const IP_ROUTE_OWNED: &[&str] = &["ip", "-j", "route", "show", "proto", ROUTE_PROTOCOL];
 
 #[derive(Deserialize)]
 struct OwnedRoute {
@@ -200,24 +208,13 @@ pub fn link_local_address(machine: &str, interface: &str) -> Ipv4Addr {
 
 impl<S: System> Backend for LinuxBackend<S> {
     fn inventory(&mut self) -> Result<Inventory, BackendError> {
-        let addrs: Vec<IpAddrEntry> = serde_json::from_str(
-            &self
-                .system
-                .run(&["ip", "-j", "addr"])
-                .map_err(BackendError)?,
-        )
-        .map_err(|e| BackendError(format!("ip -j addr: {e}")))?;
-        let routes: Vec<IpRouteEntry> = serde_json::from_str(
-            &self
-                .system
-                .run(&["ip", "-j", "route", "show", "default"])
-                .map_err(BackendError)?,
-        )
-        .map_err(|e| BackendError(format!("ip -j route: {e}")))?;
-        let nm = self
-            .system
-            .run(&["nmcli", "-t", "-f", "DEVICE,STATE", "device"])
-            .map_err(BackendError)?;
+        let addrs: Vec<IpAddrEntry> =
+            serde_json::from_str(&self.system.run(IP_ADDR).map_err(BackendError)?)
+                .map_err(|e| BackendError(format!("ip -j addr: {e}")))?;
+        let routes: Vec<IpRouteEntry> =
+            serde_json::from_str(&self.system.run(IP_ROUTE_DEFAULT).map_err(BackendError)?)
+                .map_err(|e| BackendError(format!("ip -j route: {e}")))?;
+        let nm = self.system.run(NMCLI_DEVICES).map_err(BackendError)?;
         let managed = |name: &str| {
             nm.lines()
                 .filter_map(|l| l.split_once(':'))
@@ -280,17 +277,13 @@ impl<S: System> Backend for LinuxBackend<S> {
             .collect();
         let forwarding = self
             .system
-            .run(&["sysctl", "-n", "net.ipv4.ip_forward"])
+            .run(SYSCTL_FORWARD)
             .map_err(BackendError)?
             .trim()
             == "1";
-        let owned: Vec<OwnedRoute> = serde_json::from_str(
-            &self
-                .system
-                .run(&["ip", "-j", "route", "show", "proto", ROUTE_PROTOCOL])
-                .map_err(BackendError)?,
-        )
-        .map_err(|e| BackendError(format!("ip -j route proto: {e}")))?;
+        let owned: Vec<OwnedRoute> =
+            serde_json::from_str(&self.system.run(IP_ROUTE_OWNED).map_err(BackendError)?)
+                .map_err(|e| BackendError(format!("ip -j route proto: {e}")))?;
         let routes = owned
             .into_iter()
             .filter_map(|r| {
@@ -309,6 +302,72 @@ impl<S: System> Backend for LinuxBackend<S> {
             routes,
             ..Inventory::default()
         })
+    }
+
+    fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
+        let mut captures = vec![
+            Capture::command("ip-addr.json", IP_ADDR),
+            Capture::command("ip-route-default.json", IP_ROUTE_DEFAULT),
+            Capture::command("ip-route-owned.json", IP_ROUTE_OWNED),
+            Capture::command("ip-forward", SYSCTL_FORWARD),
+            Capture::command("nmcli-device", NMCLI_DEVICES),
+            Capture::command(
+                "nm-active",
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "NAME,DEVICE,TYPE",
+                    "connection",
+                    "show",
+                    "--active",
+                ],
+            ),
+            Capture::command("kernel", &["uname", "-srm"]),
+        ];
+        for interface in self.entries("/sys/class/net")? {
+            if interface == "lo" {
+                continue;
+            }
+            for file in [
+                "type",
+                "uevent",
+                "operstate",
+                "carrier",
+                "speed",
+                "device/uevent",
+            ] {
+                captures.push(Capture::file(
+                    &format!("net-{interface}/{file}"),
+                    &format!("/sys/class/net/{interface}/{file}"),
+                ));
+            }
+            captures.push(Capture::command(
+                &format!("ethtool-{interface}"),
+                &["ethtool", &interface],
+            ));
+        }
+        let root = "/sys/class/infiniband";
+        for device in self.entries(root)? {
+            for port in self.entries(&format!("{root}/{device}/ports"))? {
+                let base = format!("{root}/{device}/ports/{port}");
+                for file in ["state", "link_layer", "rate"] {
+                    captures.push(Capture::file(
+                        &format!("infiniband/{device}/{port}/{file}"),
+                        &format!("{base}/{file}"),
+                    ));
+                }
+                for table in ["gids", "gid_attrs/types"] {
+                    for index in self.entries(&format!("{base}/{table}"))? {
+                        captures.push(Capture::file(
+                            &format!("infiniband/{device}/{port}/{table}/{index}"),
+                            &format!("{base}/{table}/{index}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(captures)
     }
 
     fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
@@ -810,6 +869,64 @@ mod tests {
                 .contains(&Action::AssignLinkLocal {
                     interface: "enp3s0".into()
                 })
+        );
+    }
+
+    #[test]
+    fn a_capture_lists_every_input_the_inventory_reads_and_nothing_else_is_run() {
+        let mut fake = connectx("0000:0000:0000:0000:0000:ffff:a9fe:0707", "4: ACTIVE");
+        fake.dirs
+            .insert("/sys/class/net".into(), "lo\nenp1s0f1np1\n".into());
+        fake.dirs.insert(
+            "/sys/class/infiniband/rocep1s0f1/ports/1/gids".into(),
+            "0\n1\n".into(),
+        );
+        let mut backend = LinuxBackend::new(fake, "host");
+        let captures = backend.captures().unwrap();
+        let names: Vec<&str> = captures
+            .iter()
+            .map(|c| match c {
+                Capture::Command { name, .. } | Capture::File { name, .. } => name.as_str(),
+            })
+            .collect();
+        for expected in [
+            "ip-addr.json",
+            "ip-route-default.json",
+            "ip-route-owned.json",
+            "ip-forward",
+            "nmcli-device",
+            "net-enp1s0f1np1/operstate",
+            "net-enp1s0f1np1/device/uevent",
+            "ethtool-enp1s0f1np1",
+            "infiniband/rocep1s0f1/1/rate",
+            "infiniband/rocep1s0f1/1/gids/1",
+            "infiniband/rocep1s0f1/1/gid_attrs/types/0",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| n.starts_with("net-lo")),
+            "the loopback is never captured"
+        );
+        // Every command the inventory runs is one a capture stores.
+        for argv in [
+            super::IP_ADDR,
+            IP_ROUTE_DEFAULT,
+            NMCLI_DEVICES,
+            SYSCTL_FORWARD,
+            IP_ROUTE_OWNED,
+        ] {
+            assert!(
+                captures
+                    .iter()
+                    .any(|c| matches!(c, Capture::Command { argv: a, .. } if a == argv)),
+                "{argv:?}"
+            );
+        }
+        assert!(
+            backend.system.events.is_empty(),
+            "a capture reads: {:?}",
+            backend.system.events
         );
     }
 }

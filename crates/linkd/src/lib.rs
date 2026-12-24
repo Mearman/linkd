@@ -248,6 +248,11 @@ impl Node {
     }
 
     fn on_hello(&mut self, interface: &str, hello: Hello) -> Vec<Send> {
+        // The kernel delivers a multicast frame back to the host that sent it, so a machine hears
+        // its own hellos on every interface it joined; it is not its own neighbour.
+        if hello.machine == self.machine {
+            return Vec::new();
+        }
         let key = (interface.to_owned(), hello.machine);
         match self.direct.get_mut(&key) {
             Some(known) if known.address == hello.address => {

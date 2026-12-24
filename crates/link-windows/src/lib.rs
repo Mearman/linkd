@@ -7,7 +7,7 @@
 //! unverified until a real capture replaces them.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -25,6 +25,14 @@ fn powershell(script: &str) -> Vec<String> {
         script,
     ])
 }
+
+/// The queries the inventory runs, shared with the capture so a capture is the inventory's exact input.
+const QUERY_ADAPTERS: &str = "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType";
+const QUERY_ADDRESSES: &str = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin";
+const QUERY_DEFAULT_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
+const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.NextHop -like '169.254.*' } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
+const QUERY_IP_INTERFACES: &str =
+    "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding";
 
 /// Wraps a pipeline so its result is always a JSON array, even for zero or one items.
 fn json_array(pipeline: &str) -> String {
@@ -205,21 +213,11 @@ impl<S: System> WindowsBackend<S> {
 
 impl<S: System> Backend for WindowsBackend<S> {
     fn inventory(&mut self) -> Result<Inventory, BackendError> {
-        let adapters: Vec<Adapter> = self.query(
-            "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType",
-        )?;
-        let addresses: Vec<AddressRow> = self.query(
-            "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin",
-        )?;
-        let defaults: Vec<RouteRow> = self.query(
-            "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex",
-        )?;
-        let routes: Vec<RouteRow> = self.query(
-            "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.NextHop -like '169.254.*' } | Select-Object DestinationPrefix,NextHop,InterfaceIndex",
-        )?;
-        let ip_interfaces: Vec<IpInterface> = self.query(
-            "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding",
-        )?;
+        let adapters: Vec<Adapter> = self.query(QUERY_ADAPTERS)?;
+        let addresses: Vec<AddressRow> = self.query(QUERY_ADDRESSES)?;
+        let defaults: Vec<RouteRow> = self.query(QUERY_DEFAULT_ROUTES)?;
+        let routes: Vec<RouteRow> = self.query(QUERY_OWNED_ROUTES)?;
+        let ip_interfaces: Vec<IpInterface> = self.query(QUERY_IP_INTERFACES)?;
 
         let interfaces: Vec<Interface> = adapters
             .iter()
@@ -293,6 +291,27 @@ impl<S: System> Backend for WindowsBackend<S> {
             routes: owned,
             ..Inventory::default()
         })
+    }
+
+    fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
+        let query = |name: &str, pipeline: &str| Capture::Command {
+            name: name.to_owned(),
+            argv: powershell(&json_array(pipeline)),
+        };
+        Ok(vec![
+            query("adapters.json", QUERY_ADAPTERS),
+            query("addresses.json", QUERY_ADDRESSES),
+            query("default-routes.json", QUERY_DEFAULT_ROUTES),
+            query("owned-routes.json", QUERY_OWNED_ROUTES),
+            query("ip-interfaces.json", QUERY_IP_INTERFACES),
+            // How PhysicalMediaType prints for each adapter, physical and virtual, as plain text.
+            Capture::Command {
+                name: "physical-media-type.txt".to_owned(),
+                argv: powershell(
+                    "Get-NetAdapter -IncludeHidden | Format-Table Name,InterfaceDescription,PhysicalMediaType,Status -AutoSize | Out-String",
+                ),
+            },
+        ])
     }
 
     fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
@@ -613,5 +632,40 @@ mod tests {
             !set.contains("'Ethernet',") && !set.contains("'Ethernet' "),
             "the LAN adapter is not touched: {set}"
         );
+    }
+
+    #[test]
+    fn a_capture_stores_the_exact_queries_the_inventory_runs() {
+        struct Quiet;
+        impl System for Quiet {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _: &str, _: &str) -> Result<(), String> {
+                Err("a capture only reads".into())
+            }
+            fn run(&mut self, _: &[&str]) -> Result<String, String> {
+                Err("a capture lists commands without running them".into())
+            }
+        }
+        let captures = WindowsBackend::new(Quiet).captures().unwrap();
+        for query in [
+            QUERY_ADAPTERS,
+            QUERY_ADDRESSES,
+            QUERY_DEFAULT_ROUTES,
+            QUERY_OWNED_ROUTES,
+            QUERY_IP_INTERFACES,
+        ] {
+            let expected = powershell(&json_array(query));
+            assert!(
+                captures
+                    .iter()
+                    .any(|c| matches!(c, Capture::Command { argv, .. } if *argv == expected)),
+                "{query}"
+            );
+        }
+        assert!(captures.iter().any(
+            |c| matches!(c, Capture::Command { name, .. } if name == "physical-media-type.txt")
+        ));
     }
 }

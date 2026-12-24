@@ -18,6 +18,38 @@ pub trait Backend {
     /// Applies one action and returns the entry that undoes it. The entry must be durable before
     /// this returns, so a crash after the change can still be reverted.
     fn apply(&mut self, action: &Action) -> Result<Undo, BackendError>;
+
+    /// Every command and file [`Backend::inventory`] reads, so a capture stores a host's exact
+    /// inputs and a fixture can be replaced by what a real host printed. Reads only; a backend
+    /// that has nothing to capture lists none.
+    fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
+        Ok(Vec::new())
+    }
+}
+
+/// One input a backend reads from its host, named for the file a capture stores it in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// A command whose standard output the backend parses.
+    Command { name: String, argv: Vec<String> },
+    /// A file the backend reads.
+    File { name: String, path: String },
+}
+
+impl Capture {
+    pub fn command(name: &str, argv: &[&str]) -> Self {
+        Capture::Command {
+            name: name.to_owned(),
+            argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    pub fn file(name: &str, path: &str) -> Self {
+        Capture::File {
+            name: name.to_owned(),
+            path: path.to_owned(),
+        }
+    }
 }
 
 /// A record of how to restore the state an [`Action`] replaced.

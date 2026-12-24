@@ -4,12 +4,13 @@
 //! Nothing changes the host unless `configure` is given `--apply` or the command is `revert`.
 
 use link_core::journal;
-use link_core::reconcile::{Backend, reconcile};
+use link_core::reconcile::{Backend, Capture, reconcile};
 use link_core::system::System;
 use link_core::{Action, Diagnosis, Inventory, plan};
 use std::fmt::Write as _;
 
-const USAGE: &str = "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert>";
+const USAGE: &str =
+    "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert|capture <directory>>";
 
 /// The links as JSON, for launchers and tools that read it instead of parsing text.
 fn status_json(inventory: &Inventory) -> String {
@@ -128,6 +129,48 @@ fn action_text(a: &Action) -> String {
     format!("{a:?}")
 }
 
+/// Stores every input the backend reads, one file each, in `directory`, so a synthetic fixture can
+/// be replaced by what a real host printed. A command that fails or a file that is absent is stored
+/// as that fact, because a capture records what the host did. Nothing on the host changes.
+fn capture(
+    backend: &mut impl Backend,
+    system: &mut impl System,
+    directory: &str,
+) -> Result<String, String> {
+    let captures = backend.captures().map_err(|e| e.0)?;
+    let count = captures.len();
+    for item in captures {
+        let (name, text) = match item {
+            Capture::Command { name, argv } => {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let text = system
+                    .run(&argv)
+                    .unwrap_or_else(|e| format!("error: {e}\n"));
+                (name, text)
+            }
+            Capture::File { name, path } => {
+                let text = system.read(&path).unwrap_or_else(|| "absent\n".to_owned());
+                (name, text)
+            }
+        };
+        system.write(&format!("{directory}/{name}"), &text)?;
+    }
+    let inventory = backend.inventory().map_err(|e| e.0)?;
+    system.write(
+        &format!("{directory}/linkctl-status.json"),
+        &(status_json(&inventory) + "\n"),
+    )?;
+    let plan = plan(&inventory);
+    let mut diagnosis = String::new();
+    for d in &plan.diagnoses {
+        let _ = writeln!(diagnosis, "{}", diagnosis_text(d));
+    }
+    system.write(&format!("{directory}/linkctl-diagnose"), &diagnosis)?;
+    Ok(format!(
+        "captured {count} inputs into {directory}; they hold addresses, so keep them private\n"
+    ))
+}
+
 /// Runs one command and returns what to print, or an error message and so a failing exit status.
 pub fn run(
     args: &[String],
@@ -181,6 +224,7 @@ pub fn run(
             }
             Ok(out)
         }
+        ["capture", directory] => capture(backend, system, directory),
         ["revert"] => {
             let reverted = journal::revert(system, journal_path)?;
             Ok(format!("reverted {reverted} change(s)\n"))
@@ -233,6 +277,55 @@ mod tests {
             self.ran.push(argv.join(" "));
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn capture_stores_each_input_and_records_a_failing_command_as_a_fact() {
+        struct Capturing(Fake);
+        impl Backend for Capturing {
+            fn inventory(&mut self) -> Result<Inventory, BackendError> {
+                self.0.inventory()
+            }
+            fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
+                self.0.apply(action)
+            }
+            fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
+                Ok(vec![
+                    Capture::command("worked", &["echo", "hi"]),
+                    Capture::command("broke", &["fails"]),
+                    Capture::file("present", "/etc/present"),
+                    Capture::file("missing", "/etc/missing"),
+                ])
+            }
+        }
+        struct Reading(Sys);
+        impl System for Reading {
+            fn read(&self, path: &str) -> Option<String> {
+                self.0.read(path)
+            }
+            fn write(&mut self, path: &str, contents: &str) -> Result<(), String> {
+                self.0.write(path, contents)
+            }
+            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+                match argv {
+                    ["echo", text] => Ok(format!("{text}\n")),
+                    _ => Err("no such command".into()),
+                }
+            }
+        }
+        let mut backend = Capturing(unaddressed());
+        let mut sys = Reading(Sys::default());
+        sys.0.files.insert("/etc/present".into(), "contents".into());
+        let out = run(&args(&["capture", "out"]), &mut backend, &mut sys, "/j").unwrap();
+        assert!(out.contains("captured 4 inputs into out"), "{out}");
+        let files = &sys.0.files;
+        assert_eq!(files["out/worked"], "hi\n");
+        assert_eq!(files["out/broke"], "error: no such command\n");
+        assert_eq!(files["out/present"], "contents");
+        assert_eq!(files["out/missing"], "absent\n");
+        assert!(files["out/linkctl-status.json"].contains("bridge0"));
+        assert!(files["out/linkctl-diagnose"].is_empty());
+        assert_eq!(backend.0.applied, 0, "a capture changes nothing");
     }
 
     fn unaddressed() -> Fake {

@@ -10,7 +10,7 @@ No source found documents how a Mac reports a blocked accessory: no log message,
 
 ## What settles it
 
-A capture, taken on a Mac while an accessory is waiting for approval and again after approval, of `system_profiler SPUSBDataType -json`, `ioreg -p IOUSB -l -w0` and the unified log filtered to the USB subsystems. The difference between the two captures is the detector's input, and its fixtures.
+A capture, taken on a Mac while an accessory is waiting for approval and again after approval, of `system_profiler SPUSBDataType -json`, `ioreg -p IOUSB -l -w0` and the unified log filtered to the USB subsystems. `linkctl capture <directory>` on a Mac stores all three (`usb-profile.json`, `ioreg-usb`, `usb-log`) with the rest of the backend's inputs; run it once while the accessory waits and once after approval. The difference between the two captures is the detector's input, and its fixtures.
 
 ## The detector in the macOS backend
 

@@ -5,7 +5,7 @@
 //! output captured from a real Mac without touching one.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -16,6 +16,14 @@ pub const JOURNAL_PATH: &str = "/var/db/linkd/journal";
 
 /// The hardware port macOS gives the bridge that joins every Thunderbolt port.
 const BRIDGE_PORT: &str = "Thunderbolt Bridge";
+
+/// The commands the inventory runs, shared with the capture so a capture is the inventory's exact input.
+const HARDWARE_PORTS: &[&str] = &["networksetup", "-listallhardwareports"];
+const DEFAULT_ROUTE: &[&str] = &["route", "-n", "get", "default"];
+const USB_PROFILE: &[&str] = &["system_profiler", "SPUSBDataType", "-json"];
+const THUNDERBOLT_PROFILE: &[&str] = &["system_profiler", "SPThunderboltDataType", "-json"];
+const SYSCTL_FORWARD: &[&str] = &["sysctl", "-n", "net.inet.ip.forwarding"];
+const NETSTAT_ROUTES: &[&str] = &["netstat", "-rn", "-f", "inet"];
 
 #[derive(Deserialize)]
 struct Profile {
@@ -185,7 +193,7 @@ impl<S: System> MacBackend<S> {
 
 impl<S: System> Backend for MacBackend<S> {
     fn inventory(&mut self) -> Result<Inventory, BackendError> {
-        let ports = self.run(&["networksetup", "-listallhardwareports"])?;
+        let ports = self.run(HARDWARE_PORTS)?;
         let bridge = ports
             .split("\n\n")
             .find(|block| block.contains(&format!("Hardware Port: {BRIDGE_PORT}")))
@@ -202,16 +210,15 @@ impl<S: System> Backend for MacBackend<S> {
         if bridge.is_none() && candidates.is_empty() {
             return Ok(Inventory::default());
         }
-        let route = self.run(&["route", "-n", "get", "default"])?;
+        let route = self.run(DEFAULT_ROUTE)?;
         let default_interface = route
             .lines()
             .find_map(|l| l.trim().strip_prefix("interface: "))
             .map(str::to_owned);
         // A Mac network function that the USB bus lists but that has produced no hardware port is
         // attached yet unusable, which is what an accessory waiting for approval looks like.
-        let usb =
-            serde_json::from_str(&self.run(&["system_profiler", "SPUSBDataType", "-json"])?)
-                .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
+        let usb = serde_json::from_str(&self.run(USB_PROFILE)?)
+            .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
         let usb_ports = ports
             .lines()
             .filter(|l| l.starts_with("Hardware Port: ") && l.contains("USB"))
@@ -221,21 +228,14 @@ impl<S: System> Backend for MacBackend<S> {
         } else {
             Vec::new()
         };
-        let forwarding = self
-            .run(&["sysctl", "-n", "net.inet.ip.forwarding"])?
-            .trim()
-            == "1";
-        let routes = owned_routes(&self.run(&["netstat", "-rn", "-f", "inet"])?);
+        let forwarding = self.run(SYSCTL_FORWARD)?.trim() == "1";
+        let routes = owned_routes(&self.run(NETSTAT_ROUTES)?);
         let mut interfaces = Vec::new();
         if let Some(bridge) = bridge {
             let ifconfig = self.run(&["ifconfig", &bridge])?;
             let info = self.run(&["networksetup", "-getinfo", BRIDGE_PORT])?;
-            let profile: Profile = serde_json::from_str(&self.run(&[
-                "system_profiler",
-                "SPThunderboltDataType",
-                "-json",
-            ])?)
-            .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
+            let profile: Profile = serde_json::from_str(&self.run(THUNDERBOLT_PROFILE)?)
+                .map_err(|e| BackendError(format!("system_profiler: {e}")))?;
             let manual = info.starts_with("Manual Configuration");
             interfaces.push(Interface {
                 carrier: ifconfig.lines().any(|l| l.trim() == "status: active"),
@@ -283,13 +283,49 @@ impl<S: System> Backend for MacBackend<S> {
         })
     }
 
+    fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
+        let mut captures = vec![
+            Capture::command("hardware-ports", HARDWARE_PORTS),
+            Capture::command("route-default", DEFAULT_ROUTE),
+            Capture::command("sysctl-forwarding", SYSCTL_FORWARD),
+            Capture::command("netstat-inet", NETSTAT_ROUTES),
+            Capture::command("thunderbolt-profile.json", THUNDERBOLT_PROFILE),
+            Capture::command("bridge-info", &["networksetup", "-getinfo", BRIDGE_PORT]),
+            // What a blocked accessory looks like is not documented (docs/macos-accessory-prompts.md),
+            // so the capture takes every view of the USB bus that could show it.
+            Capture::command("usb-profile.json", USB_PROFILE),
+            Capture::command("ioreg-usb", &["ioreg", "-p", "IOUSB", "-l", "-w0"]),
+            Capture::command(
+                "usb-log",
+                &[
+                    "log",
+                    "show",
+                    "--last",
+                    "10m",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    "subsystem CONTAINS \"USB\"",
+                ],
+            ),
+        ];
+        let ports = self.run(HARDWARE_PORTS)?;
+        for (_, device) in hardware_ports(&ports) {
+            captures.push(Capture::command(
+                &format!("ifconfig-{device}"),
+                &["ifconfig", &device],
+            ));
+        }
+        Ok(captures)
+    }
+
     fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
         match action {
             Action::AssignLinkLocal { interface } => {
                 let port = if interface == "bridge0" {
                     BRIDGE_PORT.to_owned()
                 } else {
-                    let ports = self.run(&["networksetup", "-listallhardwareports"])?;
+                    let ports = self.run(HARDWARE_PORTS)?;
                     hardware_ports(&ports)
                         .into_iter()
                         .find(|(name, device)| device == interface && is_wired_ethernet_port(name))
@@ -710,5 +746,26 @@ mod tests {
             .position(|e| e == "networksetup -setdhcp USB 10/100/1000 LAN")
             .unwrap();
         assert!(journal < change);
+    }
+
+    #[test]
+    fn a_capture_includes_the_usb_views_that_could_show_a_blocked_accessory() {
+        let mut backend = MacBackend::new(Fake::manual());
+        let captures = backend.captures().unwrap();
+        let has = |name: &str| {
+            captures
+                .iter()
+                .any(|c| matches!(c, Capture::Command { name: n, .. } if n == name))
+        };
+        for name in [
+            "usb-profile.json",
+            "ioreg-usb",
+            "usb-log",
+            "hardware-ports",
+            "ifconfig-bridge0",
+            "ifconfig-en8",
+        ] {
+            assert!(has(name), "missing {name}");
+        }
     }
 }

@@ -8,10 +8,21 @@
 use crate::{Node, Send};
 use link_core::bundle::{self, Decision, Measurement};
 use link_core::probe::{Health, Sample};
-use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
+use link_core::reconcile::{
+    Backend, BackendError, Undo, reconcile, reconcile_routing_with_ownership,
+};
 use link_core::{Diagnosis, Inventory, Medium};
 use link_status::{InterfaceStatus, NeighbourStatus, Status};
 use std::collections::BTreeMap;
+
+/// A tick that stopped at a backend error, with the frames it had ready before then. They still have
+/// to be sent: neighbours count missed hellos, and a flooded change is not flooded again until the
+/// next refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedRound {
+    pub error: BackendError,
+    pub sends: Vec<Send>,
+}
 
 /// Measures one link to one peer.
 pub trait Prober {
@@ -72,6 +83,7 @@ pub struct Daemon<B: Backend, P: Prober> {
     ticks: u64,
     forwarding_owned: bool,
     diagnoses: Vec<Diagnosis>,
+    round_failure: Option<String>,
     /// What the last tick read from the host.
     inventory: Inventory,
     /// Whether an interface the backend reports as a shared LAN or Wi-Fi segment is joined.
@@ -90,6 +102,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             ticks: 0,
             forwarding_owned: false,
             diagnoses: Vec::new(),
+            round_failure: None,
             inventory: Inventory::default(),
             lan_discovery: false,
             measurements: BTreeMap::new(),
@@ -152,7 +165,13 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             diagnoses: self.diagnoses.iter().map(ToString::to_string).collect(),
             blocked_accessories: self.inventory.blocked_accessories.clone(),
             transport_failures: transport_failures.to_vec(),
+            round_failure: self.round_failure.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     pub fn node(&self) -> &Node {
@@ -164,15 +183,30 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         self.node.receive(interface, bytes)
     }
 
+    /// Why the last tick stopped before its end, until a tick completes.
+    pub fn round_failure(&self) -> Option<&str> {
+        self.round_failure.as_deref()
+    }
+
     /// One round: configure links, learn addresses, say hello, probe neighbours, flood changes
     /// and apply routing. Fails at the first backend error, so a partial round is never reported
-    /// as complete.
-    pub fn tick(&mut self) -> Result<Vec<Send>, BackendError> {
+    /// as complete. The host is read afresh on every tick, so the next one makes good what a
+    /// failed one left undone.
+    pub fn tick(&mut self) -> Result<Vec<Send>, FailedRound> {
+        let mut sends = Vec::new();
+        let result = self.round(&mut sends);
+        self.round_failure = result.as_ref().err().map(|e| e.0.clone());
+        match result {
+            Ok(()) => Ok(sends),
+            Err(error) => Err(FailedRound { error, sends }),
+        }
+    }
+
+    fn round(&mut self, out: &mut Vec<Send>) -> Result<(), BackendError> {
         self.diagnoses = reconcile(&mut self.backend)?.diagnoses;
         self.inventory = self.backend.inventory()?;
         let inventory = &self.inventory;
         self.prober.observe(inventory);
-        let mut out = Vec::new();
         // The interfaces follow the host: a cable plugged in later is joined, and one that went
         // away or stopped being a direct link is dropped with its neighbours.
         let links: Vec<_> = inventory
@@ -238,8 +272,21 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             &mut self.backend,
             &self.node.desired_routing(),
             self.forwarding_owned,
-        )?;
-        for undo in &outcome.applied {
+        );
+        match outcome {
+            Ok(outcome) => self.note_forwarding(&outcome.applied),
+            Err(interrupted) => {
+                self.note_forwarding(&interrupted.applied);
+                return Err(interrupted.error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remembers whether linkd is what turned the host's forwarding on, so that it turns off only
+    /// what it turned on.
+    fn note_forwarding(&mut self, applied: &[Undo]) {
+        for undo in applied {
             match undo.action {
                 link_core::Action::SetForwarding { enabled: true } => self.forwarding_owned = true,
                 link_core::Action::SetForwarding { enabled: false } => {
@@ -248,7 +295,6 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
                 _ => {}
             }
         }
-        Ok(out)
     }
 }
 
@@ -270,6 +316,8 @@ pub(crate) mod tests {
         pub(crate) inventory: Inventory,
         pub(crate) applied: Vec<Action>,
         pub(crate) can_spread: bool,
+        /// A cable that went away after the inventory was read: a route through it is refused.
+        pub(crate) vanished: Option<String>,
     }
 
     impl Backend for Host {
@@ -277,6 +325,14 @@ pub(crate) mod tests {
             Ok(self.inventory.clone())
         }
         fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
+            if let Action::AddRoute(route) = action
+                && self.vanished.as_ref() == Some(&route.interface)
+            {
+                return Err(BackendError(format!(
+                    "Cannot find device {}",
+                    route.interface
+                )));
+            }
             match action {
                 Action::SetForwarding { enabled } => self.inventory.forwarding = *enabled,
                 Action::AddRoute(r) => self.inventory.routes.push(r.clone()),
@@ -330,6 +386,7 @@ pub(crate) mod tests {
             },
             applied: Vec::new(),
             can_spread: false,
+            vanished: None,
         }
     }
 
@@ -529,6 +586,52 @@ pub(crate) mod tests {
             d.backend.applied.len(),
             before,
             "a second tick changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_cable_lost_during_a_tick_fails_that_tick_and_the_next_one_recovers() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.backend.inventory.interfaces.push(second_link());
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        let hello_from_c = seal(
+            &Message::Hello(Hello {
+                machine: "C".into(),
+                seq: 1,
+                address: Some(Ipv4Addr::new(169, 254, 7, 2)),
+            }),
+            &key(3),
+        );
+        d.receive("enx1", &hello_from_c);
+        d.receive(
+            "bridge0",
+            &advert("B", 2, 2, &["A"], Ipv4Addr::new(169, 254, 1, 2)),
+        );
+        d.receive(
+            "enx1",
+            &advert("C", 3, 2, &["A"], Ipv4Addr::new(169, 254, 7, 2)),
+        );
+        d.backend.vanished = Some("enx1".into());
+        let failed = d.tick().unwrap_err();
+        assert_eq!(failed.error.0, "Cannot find device enx1");
+        assert_eq!(d.round_failure(), Some("Cannot find device enx1"));
+        assert_eq!(
+            d.status(&[]).round_failure.as_deref(),
+            Some("Cannot find device enx1")
+        );
+        assert_eq!(hellos_on(&failed.sends, "bridge0"), 1);
+        assert!(
+            d.backend.inventory.forwarding,
+            "A relays between B and C, and turned forwarding on before the failure"
+        );
+
+        d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
+        d.tick().unwrap();
+        assert_eq!(d.round_failure(), None);
+        assert!(
+            !d.backend.inventory.forwarding,
+            "linkd turned forwarding on, so it turns it off once A relays for nobody"
         );
     }
 

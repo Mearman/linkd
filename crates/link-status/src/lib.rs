@@ -51,6 +51,9 @@ pub struct Status {
     pub blocked_accessories: Vec<String>,
     /// Interfaces the transport could not serve on its last attempt, with the reason.
     pub transport_failures: Vec<String>,
+    /// Why the daemon's last round stopped before it had configured everything. It is tried again
+    /// on the next one, so a failure that stays here is one that does not pass on its own.
+    pub round_failure: Option<String>,
 }
 
 impl Status {
@@ -102,6 +105,7 @@ mod tests {
             diagnoses: vec!["en9: no peer on the cable".into()],
             blocked_accessories: vec!["Mac".into()],
             transport_failures: vec!["en8: not found".into()],
+            round_failure: Some("ip failed".into()),
         }
     }
 

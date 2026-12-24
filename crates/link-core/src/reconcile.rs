@@ -10,6 +10,29 @@ use crate::{Action, DesiredRouting, Diagnosis, Inventory, plan, plan_routing_wit
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendError(pub String);
 
+/// A routing round that stopped at a failure, with the undo entries of the actions applied before it.
+/// They changed the host, so a caller that goes on after the failure has to account for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interrupted {
+    pub error: BackendError,
+    pub applied: Vec<Undo>,
+}
+
+impl From<BackendError> for Interrupted {
+    fn from(error: BackendError) -> Self {
+        Self {
+            error,
+            applied: Vec::new(),
+        }
+    }
+}
+
+impl From<Interrupted> for BackendError {
+    fn from(interrupted: Interrupted) -> Self {
+        interrupted.error
+    }
+}
+
 /// An operating-system backend.
 pub trait Backend {
     /// Reads the current interfaces and attached accessories.
@@ -79,7 +102,7 @@ pub struct Outcome {
 /// applied before the failure stay applied; their undo entries are already durable in the
 /// backend (see [`Backend::apply`]), so they can still be reverted.
 pub fn reconcile(backend: &mut impl Backend) -> Result<Outcome, BackendError> {
-    round(backend, None)
+    Ok(round(backend, None)?)
 }
 
 /// Like [`reconcile`], and also brings forwarding and linkd-owned routes to `desired`.
@@ -87,23 +110,23 @@ pub fn reconcile_routing(
     backend: &mut impl Backend,
     desired: &DesiredRouting,
 ) -> Result<Outcome, BackendError> {
-    reconcile_routing_with_ownership(backend, desired, true)
+    Ok(reconcile_routing_with_ownership(backend, desired, true)?)
 }
 
 /// Like [`reconcile_routing`], but only turns IP forwarding off when `forwarding_owned_by_linkd`
-/// is true.
+/// is true, and a failure carries what was applied before it.
 pub fn reconcile_routing_with_ownership(
     backend: &mut impl Backend,
     desired: &DesiredRouting,
     forwarding_owned_by_linkd: bool,
-) -> Result<Outcome, BackendError> {
+) -> Result<Outcome, Interrupted> {
     round(backend, Some((desired, forwarding_owned_by_linkd)))
 }
 
 fn round(
     backend: &mut impl Backend,
     desired: Option<(&DesiredRouting, bool)>,
-) -> Result<Outcome, BackendError> {
+) -> Result<Outcome, Interrupted> {
     let inventory = backend.inventory()?;
     let plan = plan(&inventory);
     let mut actions = plan.actions;
@@ -115,7 +138,15 @@ fn round(
         ..Outcome::default()
     };
     for action in &actions {
-        outcome.applied.push(backend.apply(action)?);
+        match backend.apply(action) {
+            Ok(undo) => outcome.applied.push(undo),
+            Err(error) => {
+                return Err(Interrupted {
+                    error,
+                    applied: outcome.applied,
+                });
+            }
+        }
     }
     Ok(outcome)
 }

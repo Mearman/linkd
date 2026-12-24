@@ -117,6 +117,16 @@ pub fn mbps(bytes: u64, elapsed: Duration) -> u32 {
 /// Measures every member alone, one after another, then all at once, sending `bytes` over each.
 /// `members` are the servers on each parallel link, in a fixed order the result keeps.
 pub fn bundle(members: &[SocketAddr], bytes: u64) -> io::Result<Measurement> {
+    bundle_with(members, bytes, transfer)
+}
+
+/// [`bundle`] over any `transfer`, which sends a number of bytes to a member and says how long it
+/// took.
+fn bundle_with(
+    members: &[SocketAddr],
+    bytes: u64,
+    transfer: impl Fn(SocketAddr, u64) -> io::Result<Duration> + Sync,
+) -> io::Result<Measurement> {
     let mut alone = Vec::new();
     for &member in members {
         alone.push(mbps(bytes, transfer(member, bytes)?));
@@ -126,7 +136,7 @@ pub fn bundle(members: &[SocketAddr], bytes: u64) -> io::Result<Measurement> {
         let handles: Vec<_> = members
             .iter()
             .map(|&member| {
-                let barrier = &barrier;
+                let (barrier, transfer) = (&barrier, &transfer);
                 scope.spawn(move || {
                     barrier.wait();
                     transfer(member, bytes)
@@ -154,6 +164,7 @@ pub fn bundle(members: &[SocketAddr], bytes: u64) -> io::Result<Measurement> {
 mod tests {
     use super::*;
     use link_core::bundle::{Decision, decide};
+    use std::sync::{Condvar, Mutex};
 
     fn server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -173,6 +184,73 @@ mod tests {
         );
         assert!(measurement.alone.iter().all(|&m| m > 0));
         assert!(measurement.together > 0);
+    }
+
+    /// Transfers that take scripted times: each member's first is the one alone, its second the one
+    /// beside the others.
+    struct Scripted {
+        times: BTreeMap<SocketAddr, [Duration; 2]>,
+        state: Mutex<Calls>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct Calls {
+        made: BTreeMap<SocketAddr, usize>,
+        together: usize,
+    }
+
+    impl Scripted {
+        /// Fails when a member that should run beside the others never sees them all under way.
+        fn transfer(&self, member: SocketAddr, bytes: u64) -> io::Result<Duration> {
+            assert_eq!(bytes, 125_000_000, "every transfer sends the same amount");
+            let mut state = self.state.lock().unwrap();
+            let made = state.made.entry(member).or_default();
+            let call = *made;
+            *made += 1;
+            if call == 0 {
+                assert_eq!(state.together, 0, "a member alone shares nothing");
+            } else {
+                state.together += 1;
+                self.changed.notify_all();
+                let everyone = self.times.len();
+                let (_state, waited) = self
+                    .changed
+                    .wait_timeout_while(state, Duration::from_secs(10), |s| s.together < everyone)
+                    .unwrap();
+                if waited.timed_out() {
+                    return Err(io::Error::other("the members ran one after another"));
+                }
+            }
+            Ok(self.times[&member][call])
+        }
+    }
+
+    #[test]
+    fn the_total_is_what_every_member_carried_over_the_time_the_slowest_took() {
+        let fast = SocketAddr::from(([192, 0, 2, 1], 1));
+        let slow = SocketAddr::from(([192, 0, 2, 2], 2));
+        let millis = Duration::from_millis;
+        let script = Scripted {
+            times: BTreeMap::from([
+                (fast, [millis(1000), millis(1250)]),
+                (slow, [millis(2000), millis(2500)]),
+            ]),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        };
+        // 125 MB is 1000 Mbit, so the pair carried 2000 Mbit in the slower member's 2.5 seconds.
+        let measured = bundle_with(&[fast, slow], 125_000_000, |member, bytes| {
+            script.transfer(member, bytes)
+        })
+        .unwrap();
+        assert_eq!(
+            measured,
+            Measurement {
+                alone: vec![1000, 500],
+                together: 800,
+            }
+        );
     }
 
     #[test]

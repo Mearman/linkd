@@ -10,8 +10,8 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_schema::resources::{EdgeLinkMetrics, LinkCostClass, PairwiseLinkTier};
 use fabric_traits::{
-    FabricError, FabricResult, LinkEvent, LinkEventKind, TopologyInference, UnderlayDiscovery,
-    UnderlayPath,
+    FabricError, FabricResult, LinkEvent, LinkEventKind, TopologyInference, TransitRoute,
+    UnderlayDiscovery, UnderlayMedium, UnderlayPath,
 };
 use link_core::{Inventory, Medium};
 use tokio::sync::Mutex;
@@ -151,42 +151,26 @@ impl LinkdUnderlayDiscovery {
         }
     }
 
-    /// Rank a pair's link tier cleanly from `Medium`.
-    pub const fn medium_to_tier(medium: Option<Medium>) -> PairwiseLinkTier {
-        match medium {
-            Some(Medium::Thunderbolt) | Some(Medium::UsbNcm) => PairwiseLinkTier::ThunderboltUsb4,
-            Some(Medium::DirectEthernet) | Some(Medium::Lan) => PairwiseLinkTier::LanDirect,
-            None => PairwiseLinkTier::WanDirect,
-        }
-    }
-
-    /// Normalize and ingest macOS Thunderbolt Bridge (`bridge*`) interfaces into `UnderlayDiscovery`,
-    /// recording low-latency `ThunderboltUsb4` (`9000` MTU) edge metrics when `peer_id` is supplied.
+    /// Ingest a macOS inventory into `UnderlayDiscovery`, recording a low-latency
+    /// `ThunderboltUsb4` (`9000` MTU) edge to `peer_id` when a Thunderbolt link has carrier. The
+    /// medium comes from the backend: a `bridge*` name alone is also what a VM bridge has.
     pub async fn ingest_darwin_bridge_inventory(
         &self,
         host_id: HostId,
         peer_id: Option<HostId>,
-        mut inventory: Inventory,
+        inventory: Inventory,
     ) {
-        let mut thunderbolt_up = false;
-        for iface in &mut inventory.interfaces {
-            if iface.name.starts_with("bridge") {
-                iface.medium = Some(Medium::Thunderbolt);
-                if iface.speed_mbps.is_none() {
-                    iface.speed_mbps = Some(40_000);
-                }
-                if iface.carrier {
-                    thunderbolt_up = true;
-                }
-            }
-        }
+        let thunderbolt_up = inventory
+            .interfaces
+            .iter()
+            .any(|i| i.carrier && i.medium == Some(Medium::Thunderbolt));
         self.update_inventory(host_id, inventory).await;
         if thunderbolt_up && let Some(dst) = peer_id {
             self.ingest_probe(
                 host_id,
                 dst,
                 EdgeProbeSample {
-                    tier: PairwiseLinkTier::ThunderboltUsb4,
+                    tier: UnderlayMedium::Thunderbolt.link_tier(),
                     bw_up_bps: 40_000_000_000,
                     bw_down_bps: 40_000_000_000,
                     rtt_ms: 0.3,
@@ -231,32 +215,27 @@ impl LinkdUnderlayDiscovery {
         self.discover_underlays(host_id).await
     }
 
-    /// Read-only cross-platform probe returning discovered direct-link underlays and any
-    /// `linkd`-owned `/32` multi-hop transit destinations.
-    pub async fn probe_local_underlays_and_routes(
+    /// Read-only cross-platform probe of the local direct-link underlays, each with the
+    /// `linkd`-owned `/32` transit routes that leave through it.
+    pub async fn probe_local_underlays(
         &self,
         host_id: HostId,
         machine_name: &str,
-    ) -> FabricResult<(Vec<UnderlayPath>, Vec<std::net::Ipv4Addr>)> {
+    ) -> FabricResult<Vec<UnderlayPath>> {
         #[cfg(target_os = "macos")]
-        let _ = machine_name;
-        #[cfg(target_os = "macos")]
-        let paths = self.probe_macos_thunderbolt_bridge(host_id).await?;
+        {
+            let _ = machine_name;
+            self.probe_macos_thunderbolt_bridge(host_id).await
+        }
         #[cfg(target_os = "linux")]
-        let paths = self.probe_linux_direct_links(host_id, machine_name).await?;
+        {
+            self.probe_linux_direct_links(host_id, machine_name).await
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let paths = {
+        {
             let _ = (host_id, machine_name);
-            Vec::new()
-        };
-        let routes = self
-            .hosts
-            .lock()
-            .await
-            .get(&host_id)
-            .map(|h| h.inventory.routes.iter().map(|r| r.destination).collect())
-            .unwrap_or_default();
-        Ok((paths, routes))
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -308,13 +287,20 @@ fn ewma_u64(prev: u64, sample: u64) -> u64 {
     blended.round().max(0.0) as u64
 }
 
-fn medium_label(medium: Option<Medium>) -> (&'static str, bool, u16) {
+fn underlay_medium(medium: Medium) -> UnderlayMedium {
     match medium {
-        Some(Medium::Thunderbolt) => ("thunderbolt", true, 9000),
-        Some(Medium::UsbNcm) => ("usb4-ncm", true, 4096),
-        Some(Medium::DirectEthernet) => ("direct-eth", true, 9000),
-        Some(Medium::Lan) => ("lan", true, 1500),
-        None => ("wan", false, 1500),
+        Medium::Thunderbolt => UnderlayMedium::Thunderbolt,
+        Medium::UsbNcm => UnderlayMedium::UsbNcm,
+        Medium::DirectEthernet => UnderlayMedium::DirectEthernet,
+        Medium::Lan => UnderlayMedium::Lan,
+    }
+}
+
+fn medium_mtu(medium: Option<Medium>) -> u16 {
+    match medium {
+        Some(Medium::Thunderbolt | Medium::DirectEthernet) => 9000,
+        Some(Medium::UsbNcm) => 4096,
+        Some(Medium::Lan) | None => 1500,
     }
 }
 
@@ -330,7 +316,6 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
             if !iface.carrier {
                 continue;
             }
-            let (kind, p2p_direct, mtu) = medium_label(iface.medium);
             let local_addr = iface
                 .address
                 .map(|(a, _)| IpAddr::V4(a.ip))
@@ -338,10 +323,19 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
             paths.push(UnderlayPath {
                 underlay_id: iface.name.clone(),
                 interface_name: iface.name.clone(),
-                kind: kind.into(),
+                medium: iface.medium.map(underlay_medium),
                 local_addr,
-                mtu,
-                p2p_direct,
+                mtu: medium_mtu(iface.medium),
+                transit_routes: state
+                    .inventory
+                    .routes
+                    .iter()
+                    .filter(|r| r.interface == iface.name)
+                    .map(|r| TransitRoute {
+                        destination: r.destination,
+                        via: r.via,
+                    })
+                    .collect(),
             });
         }
         Ok(paths)
@@ -417,7 +411,7 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use link_core::{Address, AddressSource, Interface};
+    use link_core::{Address, AddressSource, Interface, RouteEntry};
 
     use super::*;
 
@@ -469,9 +463,10 @@ mod tests {
 
         let underlays = disc.discover_underlays(h1).await.unwrap();
         assert_eq!(underlays.len(), 2);
-        assert_eq!(underlays[0].kind, "thunderbolt");
-        assert!(underlays[0].p2p_direct);
+        assert_eq!(underlays[0].medium, Some(UnderlayMedium::Thunderbolt));
+        assert!(underlays[0].is_link_local_cable());
         assert_eq!(underlays[0].mtu, 9000);
+        assert_eq!(underlays[1].medium, None);
 
         // Two probes verify EWMA smoothing + PMTU change event.
         disc.ingest_probe(
@@ -550,7 +545,7 @@ mod tests {
             Inventory {
                 interfaces: vec![Interface {
                     name: "bridge0".into(),
-                    medium: None,
+                    medium: Some(Medium::Thunderbolt),
                     carrier: true,
                     address: Some((
                         Address {
@@ -570,9 +565,9 @@ mod tests {
 
         let underlays = disc.discover_underlays(h_mac).await.unwrap();
         assert_eq!(underlays.len(), 1);
-        assert_eq!(underlays[0].kind, "thunderbolt");
+        assert_eq!(underlays[0].medium, Some(UnderlayMedium::Thunderbolt));
         assert_eq!(underlays[0].mtu, 9000);
-        assert!(underlays[0].p2p_direct);
+        assert!(underlays[0].is_link_local_cable());
 
         let edge = disc.measure_edge_metrics(h_mac, h_peer).await.unwrap();
         assert_eq!(edge.pairwise_link_tier, PairwiseLinkTier::ThunderboltUsb4);
@@ -580,5 +575,85 @@ mod tests {
 
         let topo = disc.infer_topology_domains(h_mac).await.unwrap();
         assert_eq!(topo.inferred_site, "site-direct-sub2ms");
+    }
+
+    fn interface(name: &str, medium: Option<Medium>, ip: Ipv4Addr) -> Interface {
+        Interface {
+            name: name.into(),
+            medium,
+            carrier: true,
+            address: Some((Address { ip, prefix: 16 }, AddressSource::Automatic)),
+            default_route: false,
+            speed_mbps: None,
+            manager_owned: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_medium_reaches_the_descriptor_whatever_the_interface_is_called() {
+        for (medium, expected) in [
+            (Some(Medium::Thunderbolt), Some(UnderlayMedium::Thunderbolt)),
+            (Some(Medium::UsbNcm), Some(UnderlayMedium::UsbNcm)),
+            (
+                Some(Medium::DirectEthernet),
+                Some(UnderlayMedium::DirectEthernet),
+            ),
+            (Some(Medium::Lan), Some(UnderlayMedium::Lan)),
+            (None, None),
+        ] {
+            let disc = LinkdUnderlayDiscovery::new();
+            let host = HostId([3u8; 32]);
+            // A VM bridge shares the `bridge` prefix with the Thunderbolt bridge.
+            let inventory = Inventory {
+                interfaces: vec![interface(
+                    "bridge100",
+                    medium,
+                    Ipv4Addr::new(169, 254, 5, 1),
+                )],
+                ..Inventory::default()
+            };
+            disc.ingest_darwin_bridge_inventory(host, None, inventory)
+                .await;
+            let paths = disc.discover_underlays(host).await.unwrap();
+            assert_eq!(paths[0].medium, expected, "{medium:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transit_routes_belong_to_the_interface_they_leave_through() {
+        let disc = LinkdUnderlayDiscovery::new();
+        let host = HostId([4u8; 32]);
+        let route = |last: u8, interface: &str| RouteEntry {
+            destination: Ipv4Addr::new(192, 0, 2, last),
+            via: Ipv4Addr::new(169, 254, 5, last),
+            interface: interface.into(),
+        };
+        let cable = Some(Medium::DirectEthernet);
+        disc.update_inventory(
+            host,
+            Inventory {
+                interfaces: vec![
+                    interface("cable0", cable, Ipv4Addr::new(169, 254, 5, 1)),
+                    interface("cable1", cable, Ipv4Addr::new(169, 254, 6, 1)),
+                ],
+                routes: vec![route(7, "cable0"), route(8, "cable1"), route(9, "cable0")],
+                ..Inventory::default()
+            },
+        )
+        .await;
+        let paths = disc.discover_underlays(host).await.unwrap();
+        let destinations = |i: usize| -> Vec<u8> {
+            paths[i]
+                .transit_routes
+                .iter()
+                .map(|r| r.destination.octets()[3])
+                .collect()
+        };
+        assert_eq!(destinations(0), [7, 9]);
+        assert_eq!(destinations(1), [8]);
+        assert_eq!(
+            paths[1].transit_routes[0].via,
+            Ipv4Addr::new(169, 254, 5, 8)
+        );
     }
 }

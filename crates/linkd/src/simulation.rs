@@ -137,6 +137,22 @@ impl Net {
         self.settle();
     }
 
+    /// Records a measured state for a cable (a two-endpoint segment) at both ends and floods it.
+    fn measure(&mut self, segment: usize, up: bool, cost: u32) {
+        let endpoints = self.segments[segment].clone();
+        for (machine, interface) in &endpoints {
+            for (other, _) in endpoints.iter().filter(|(m, _)| m != machine) {
+                let out = self
+                    .nodes
+                    .get_mut(machine)
+                    .unwrap()
+                    .set_link(interface, other, up, cost);
+                self.send(machine, out);
+            }
+        }
+        self.settle();
+    }
+
     fn expect_everyone_agrees_with(&self, cabled: &[(&str, &str)], hubs: &[&[&str]]) {
         let mut links: Vec<DirectLink> = cabled.iter().map(|(a, b)| link(a, b)).collect();
         for hub in hubs {
@@ -373,4 +389,87 @@ fn a_restarted_machine_resumes_above_its_old_sequence_and_the_network_hears_it()
     );
     net.round();
     net.expect_everyone_agrees_with(&[("A", "B"), ("B", "C")], &[]);
+}
+
+/// Two cables between A and B, the first cheap and the second slow, with a detour through D that
+/// costs more than the cheap cable and less than the slow one.
+fn parallel_cables() -> Net {
+    let mut net = Net::new(&["A", "B", "C", "D"]);
+    let cheap = net.connect(&["A", "B"]);
+    let slow = net.connect(&["A", "B"]);
+    let onward = net.connect(&["B", "C"]);
+    let detour_a = net.connect(&["A", "D"]);
+    let detour_c = net.connect(&["D", "C"]);
+    net.start();
+    net.measure(cheap, true, 1);
+    net.measure(slow, true, 100);
+    net.measure(onward, true, 1);
+    net.measure(detour_a, true, 1);
+    net.measure(detour_c, true, 20);
+    net
+}
+
+#[test]
+fn parallel_cables_count_at_their_cheapest_when_routes_are_computed() {
+    let net = parallel_cables();
+    let route = net.nodes["A"]
+        .routing()
+        .routes
+        .into_iter()
+        .find(|r| r.from == "A" && r.to == "C")
+        .unwrap();
+    assert_eq!(
+        route.path,
+        ["A", "B", "C"],
+        "the slow cable must not hide the cheap one from the route computation"
+    );
+}
+
+#[test]
+fn a_route_through_a_neighbour_uses_its_cheapest_up_cable() {
+    let net = parallel_cables();
+    let routes = net.nodes["A"].desired_routing().routes;
+    let to_c: Vec<_> = routes
+        .iter()
+        .filter(|r| r.destination == address("C", 2))
+        .collect();
+    assert_eq!(to_c.len(), 1);
+    assert_eq!(
+        to_c[0].interface, "if0",
+        "the cheap cable, not the slow one"
+    );
+    assert_eq!(to_c[0].via, address("B", 0));
+}
+
+#[test]
+fn a_route_through_a_neighbour_never_uses_a_cable_that_is_down() {
+    let mut net = parallel_cables();
+    // The detour must stay dearer than the slow cable, so only the cable choice is under test.
+    net.measure(4, true, 500);
+    net.measure(0, false, 1);
+    let routes = net.nodes["A"].desired_routing().routes;
+    let to_c: Vec<_> = routes
+        .iter()
+        .filter(|r| r.destination == address("C", 2))
+        .collect();
+    assert_eq!(to_c.len(), 1);
+    assert_eq!(
+        to_c[0].interface, "if1",
+        "the remaining up cable carries the route"
+    );
+    assert_eq!(to_c[0].via, address("B", 1));
+}
+
+#[test]
+fn two_cables_between_a_pair_do_not_echo_adverts_forever() {
+    let mut net = Net::new(&["A", "B"]);
+    let first = net.connect(&["A", "B"]);
+    net.connect(&["A", "B"]);
+    net.start();
+    net.measure(first, true, 7);
+    assert!(
+        net.deliveries < 200,
+        "one change to a two-cable pair took {} frames to settle",
+        net.deliveries
+    );
 }

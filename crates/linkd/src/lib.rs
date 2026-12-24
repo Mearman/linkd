@@ -277,6 +277,16 @@ impl Node {
 
     fn on_advert(&mut self, interface: &str, advert: Advert, bytes: &[u8]) -> Vec<Send> {
         if advert.machine == self.machine {
+            // Parallel links and loops hand a machine's newest advert straight back to it. That
+            // copy is this run's own truth, and answering it with a newer advert would make the
+            // next echo do the same, for ever.
+            if self
+                .adverts
+                .get(&self.machine)
+                .is_some_and(|own| own == bytes)
+            {
+                return Vec::new();
+            }
             // Only this machine signs its own adverts, so one it did not just make is a copy from
             // before a restart that peers still hold. Its links are not this run's truth: move
             // past its sequence number, so peers accept the replacement, and originate that.
@@ -300,16 +310,17 @@ impl Node {
 
     /// The links every machine reports, kept only where both ends list each other as up.
     fn graph(&self) -> Vec<DirectLink> {
-        let claims: BTreeMap<(&str, &str), u32> = self
-            .decoded
-            .values()
-            .flat_map(|a| {
-                a.links
-                    .iter()
-                    .filter(|l| l.up)
-                    .map(move |l| ((a.machine.as_str(), l.peer.as_str()), l.cost))
-            })
-            .collect();
+        // A machine lists one link per interface, so two cables to one peer are two entries; the
+        // pair counts at its cheapest up cable.
+        let mut claims: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+        for advert in self.decoded.values() {
+            for link in advert.links.iter().filter(|l| l.up) {
+                claims
+                    .entry((advert.machine.as_str(), link.peer.as_str()))
+                    .and_modify(|cost| *cost = (*cost).min(link.cost))
+                    .or_insert(link.cost);
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut links = Vec::new();
         for (&(a, b), &cost) in &claims {
@@ -340,10 +351,13 @@ impl Node {
             .iter()
             .filter(|r| r.from == self.machine)
             .filter_map(|r| {
+                // The cheapest up cable to the next hop that has an address to route through; the
+                // map is ordered by interface, so a tie goes to the lowest name.
                 let (interface, neighbour) = self
                     .direct
                     .iter()
-                    .find(|((_, peer), _)| *peer == r.next_hop)
+                    .filter(|((_, peer), n)| *peer == r.next_hop && n.up && n.address.is_some())
+                    .min_by_key(|(_, n)| n.cost)
                     .map(|((interface, _), neighbour)| (interface, neighbour))?;
                 let via = neighbour.address?;
                 let destination = self.decoded.get(&r.to)?;

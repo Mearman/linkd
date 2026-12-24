@@ -5,7 +5,7 @@
 //! output captured from a real Mac without touching one.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Revert, Spreading, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -502,6 +502,34 @@ impl<S: System> Backend for MacBackend<S> {
     }
 }
 
+impl<S: System> Revert for MacBackend<S> {
+    fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+        let step: Vec<&str> = step.iter().map(String::as_str).collect();
+        let ran = self.run(&step);
+        match step.as_slice() {
+            // `route` exits successfully whatever the kernel did, so the routing table is asked.
+            ["route", "-n", "delete", _, network] => {
+                let destination = network.trim_end_matches("/32");
+                let left = owned_routes(&self.run(NETSTAT_ROUTES)?)
+                    .iter()
+                    .any(|route| route.destination.to_string() == destination);
+                if left {
+                    let printed = ran?;
+                    return Err(BackendError(format!("still there: {}", printed.trim())));
+                }
+                Ok(())
+            }
+            ["route", "-n", "add", ..] => Ok(()),
+            ["networksetup", _, port, ..] if ran.is_err() => {
+                let ports = self.run(HARDWARE_PORTS)?;
+                let there = hardware_ports(&ports).iter().any(|(name, _)| name == port);
+                if there { ran.map(|_| ()) } else { Ok(()) }
+            }
+            _ => ran.map(|_| ()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +632,8 @@ mod tests {
         ifconfig: String,
         getinfo: String,
         ran: Vec<String>,
+        /// Every command that changes the host fails.
+        refusing: bool,
     }
 
     impl Fake {
@@ -615,6 +645,7 @@ mod tests {
                 ifconfig: IFCONFIG_MANUAL.into(),
                 getinfo: GETINFO_MANUAL.into(),
                 ran: Vec::new(),
+                refusing: false,
             }
         }
     }
@@ -641,6 +672,7 @@ mod tests {
                 ["ifconfig", _] => Ok(String::new()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
+                _ if self.refusing => Err("refused".into()),
                 other => {
                     self.ran.push(other.join(" "));
                     Ok(String::new())
@@ -1086,5 +1118,43 @@ mod tests {
         ] {
             assert!(has(name), "missing {name}");
         }
+    }
+
+    /// Whether each undo step succeeds, given as its words separated by commas.
+    fn undone(refusing: bool, steps: &[&str]) -> Vec<bool> {
+        let mut backend = MacBackend::new(Fake {
+            refusing,
+            ..Fake::manual()
+        });
+        steps
+            .iter()
+            .map(|step| {
+                let step: Vec<&str> = step.split(',').collect();
+                backend.undo(&command(&step)).is_ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_undo_fails_while_the_change_is_there_whatever_the_command_says() {
+        let route = "route,-n,delete,-host,169.254.9.3";
+        assert!(NETSTAT.contains("169.254.9.3 "));
+        assert_eq!(undone(false, &[route]), [false]);
+        let steps = [
+            route,
+            "networksetup,-setv4off,Thunderbolt Bridge",
+            "sysctl,-w,net.inet.ip.forwarding=0",
+        ];
+        assert_eq!(undone(true, &steps), [false; 3]);
+    }
+
+    #[test]
+    fn an_undo_has_nothing_left_to_do_once_the_port_or_the_route_has_gone() {
+        let steps = [
+            "route,-n,delete,-net,169.254.2.9/32",
+            "route,-n,add,-net,169.254.2.9/32,-interface,en13,-cloning,-proto1",
+            "networksetup,-setv4off,USB LAN",
+        ];
+        assert_eq!(undone(true, &steps), [true; 3]);
     }
 }

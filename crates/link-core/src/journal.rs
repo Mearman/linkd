@@ -2,9 +2,9 @@
 //!
 //! Each applied action records the commands that undo it. The entry is written before the change
 //! is made, so a crash between the write and the change leaves a harmless entry and a crash after
-//! the change leaves a way back. [`revert`] runs the newest entry's commands first.
+//! the change leaves a way back. [`revert`] undoes the newest entry first.
 
-use crate::reconcile::Undo;
+use crate::reconcile::{Revert, Undo};
 use crate::system::System;
 
 const FIELD: char = '\t';
@@ -63,19 +63,22 @@ pub fn append(system: &mut impl System, path: &str, undo: &Undo) -> Result<(), S
     system.write(path, &text)
 }
 
-/// Runs every journalled entry's undo commands, newest entry first, removing each entry once all
-/// its commands succeed. Stops at the first failing command and leaves that entry and every older
-/// one in place, so a revert can be retried. Returns how many entries were reverted.
-pub fn revert(system: &mut impl System, path: &str) -> Result<usize, String> {
+/// Undoes every journalled entry through the backend that made it, newest entry first, removing each
+/// entry once all its steps are done. Stops at the first step that fails and leaves that entry and
+/// every older one in place, so a revert can be retried. Returns how many entries were reverted.
+pub fn revert(
+    system: &mut impl System,
+    backend: &mut impl Revert,
+    path: &str,
+) -> Result<usize, String> {
     let text = system.read(path).unwrap_or_default();
     let mut lines: Vec<&str> = text.lines().collect();
     let mut reverted = 0;
     while let Some(line) = lines.last() {
         for step in decode(line) {
-            let argv: Vec<&str> = step.iter().map(String::as_str).collect();
-            if let Err(e) = system.run(&argv) {
+            if let Err(e) = backend.undo(&step) {
                 system.write(path, &join(&lines))?;
-                return Err(format!("{}: {e}", step.join(" ")));
+                return Err(format!("{}: {}", step.join(" "), e.0));
             }
         }
         lines.pop();
@@ -93,13 +96,29 @@ fn join(lines: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::Action;
+    use crate::reconcile::BackendError;
     use std::collections::BTreeMap;
 
     #[derive(Default)]
     struct Fake {
         files: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct Undoing {
         ran: Vec<String>,
         fail_on: Option<String>,
+    }
+
+    impl Revert for Undoing {
+        fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+            let line = step.join(" ");
+            if self.fail_on.as_deref() == Some(line.as_str()) {
+                return Err(BackendError("refused".into()));
+            }
+            self.ran.push(line);
+            Ok(())
+        }
     }
 
     impl System for Fake {
@@ -111,12 +130,7 @@ mod tests {
             Ok(())
         }
         fn run(&mut self, argv: &[&str]) -> Result<String, String> {
-            let line = argv.join(" ");
-            if self.fail_on.as_deref() == Some(line.as_str()) {
-                return Err("refused".into());
-            }
-            self.ran.push(line);
-            Ok(String::new())
+            Err(format!("the journal runs nothing itself: {argv:?}"))
         }
     }
 
@@ -132,18 +146,20 @@ mod tests {
     #[test]
     fn a_change_that_is_tried_again_is_journalled_once() {
         let mut fake = Fake::default();
+        let mut undoing = Undoing::default();
         let first = entry("a", vec![command(&["undo", "a"])]);
         let second = entry("b", vec![command(&["undo", "b"])]);
         for undo in [&first, &second, &second, &second] {
             append(&mut fake, "/journal", undo).unwrap();
         }
-        assert_eq!(revert(&mut fake, "/journal").unwrap(), 2);
-        assert_eq!(fake.ran, ["undo b", "undo a"]);
+        assert_eq!(revert(&mut fake, &mut undoing, "/journal").unwrap(), 2);
+        assert_eq!(undoing.ran, ["undo b", "undo a"]);
     }
 
     #[test]
     fn revert_runs_newest_first_and_empties_the_journal() {
         let mut fake = Fake::default();
+        let mut undoing = Undoing::default();
         append(
             &mut fake,
             "/j",
@@ -154,11 +170,11 @@ mod tests {
         )
         .unwrap();
         append(&mut fake, "/j", &entry("b", vec![command(&["undo", "b"])])).unwrap();
-        assert_eq!(revert(&mut fake, "/j"), Ok(2));
-        assert_eq!(fake.ran, ["undo b", "undo a1", "undo a2"]);
+        assert_eq!(revert(&mut fake, &mut undoing, "/j"), Ok(2));
+        assert_eq!(undoing.ran, ["undo b", "undo a1", "undo a2"]);
         assert_eq!(fake.files["/j"], "");
         assert_eq!(
-            revert(&mut fake, "/j"),
+            revert(&mut fake, &mut undoing, "/j"),
             Ok(0),
             "a second revert has nothing to do"
         );
@@ -167,16 +183,21 @@ mod tests {
     #[test]
     fn a_failing_undo_keeps_that_entry_and_older_ones_for_a_retry() {
         let mut fake = Fake::default();
+        let mut undoing = Undoing::default();
         append(&mut fake, "/j", &entry("a", vec![command(&["undo", "a"])])).unwrap();
         append(&mut fake, "/j", &entry("b", vec![command(&["undo", "b"])])).unwrap();
         append(&mut fake, "/j", &entry("c", vec![command(&["undo", "c"])])).unwrap();
-        fake.fail_on = Some("undo b".into());
-        assert!(revert(&mut fake, "/j").unwrap_err().contains("undo b"));
-        assert_eq!(fake.ran, ["undo c"]);
+        undoing.fail_on = Some("undo b".into());
+        assert!(
+            revert(&mut fake, &mut undoing, "/j")
+                .unwrap_err()
+                .contains("undo b")
+        );
+        assert_eq!(undoing.ran, ["undo c"]);
         assert_eq!(fake.files["/j"].lines().count(), 2);
-        fake.fail_on = None;
-        assert_eq!(revert(&mut fake, "/j"), Ok(2));
-        assert_eq!(fake.ran, ["undo c", "undo b", "undo a"]);
+        undoing.fail_on = None;
+        assert_eq!(revert(&mut fake, &mut undoing, "/j"), Ok(2));
+        assert_eq!(undoing.ran, ["undo c", "undo b", "undo a"]);
     }
 
     #[test]

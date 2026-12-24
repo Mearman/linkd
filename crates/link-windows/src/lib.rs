@@ -7,7 +7,7 @@
 //! unverified until a real capture replaces them.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Revert, Spreading, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -159,6 +159,14 @@ fn quoted(name: &str) -> Result<String, BackendError> {
         )));
     }
     Ok(format!("'{name}'"))
+}
+
+/// The adapters a command names, as it names them: quoted and separated by commas.
+fn named_adapters(script: &str) -> Option<&str> {
+    let (_, rest) = script.split_once("-InterfaceAlias ")?;
+    // A quoted name holds no quote, so the first one with an option after it ends the list.
+    let end = rest.find("' -").map_or(rest.len(), |quote| quote + 1);
+    Some(&rest[..end])
 }
 
 /// The command that installs a route on an adapter, whose name is already quoted. A neighbour's own
@@ -451,6 +459,48 @@ impl<S: System> Backend for WindowsBackend<S> {
     }
 }
 
+impl<S: System> Revert for WindowsBackend<S> {
+    fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+        let argv: Vec<&str> = step.iter().map(String::as_str).collect();
+        let Err(refused) = self.system.run(&argv) else {
+            return Ok(());
+        };
+        let refused = BackendError(refused);
+        let script = argv.last().copied().unwrap_or_default();
+        let Some(named) = named_adapters(script) else {
+            return Err(refused);
+        };
+        let adapters: Vec<Adapter> = self.query(QUERY_ADAPTERS)?;
+        let names: Vec<&str> = named.trim_matches('\'').split("','").collect();
+        let left: Vec<&Adapter> = adapters
+            .iter()
+            .filter(|adapter| names.contains(&adapter.name.as_str()))
+            .collect();
+        if left.is_empty() || script.starts_with("New-NetRoute ") {
+            return Ok(());
+        }
+        if left.len() < names.len() {
+            // Forwarding is set on several adapters by one command, which fails when any has gone.
+            let left: Vec<String> = left
+                .iter()
+                .map(|adapter| quoted(&adapter.name))
+                .collect::<Result<_, _>>()?;
+            return self.change(&script.replacen(named, &left.join(","), 1));
+        }
+        if let Some(options) = script.strip_prefix("Remove-NetRoute -DestinationPrefix ") {
+            let routes: Vec<RouteRow> = self.query(QUERY_OWNED_ROUTES)?;
+            let there = routes.iter().any(|route| {
+                options.split(' ').next() == Some(route.destination.as_str())
+                    && left.iter().any(|adapter| adapter.index == route.index)
+            });
+            if !there {
+                return Ok(());
+            }
+        }
+        Err(refused)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +529,8 @@ mod tests {
         ipif: String,
         addresses: String,
         adapters_extra: String,
+        /// A command that changes the host fails when it contains this.
+        refuses: Option<String>,
     }
 
     impl Fake {
@@ -521,6 +573,8 @@ mod tests {
                 &self.ipif
             } else if script.contains("Get-NetAdapter -Name") {
                 r#"[{"ifIndex":9}]"#
+            } else if self.refuses.as_ref().is_some_and(|r| script.contains(r)) {
+                return Err("refused".into());
             } else {
                 self.ran.push(script.to_owned());
                 return Ok(String::new());
@@ -791,5 +845,55 @@ mod tests {
         assert!(captures.iter().any(
             |c| matches!(c, Capture::Command { name, .. } if name == "physical-media-type.txt")
         ));
+    }
+
+    /// Undoes each step on a host that refuses the commands containing `refuses`: whether it
+    /// succeeded, and what ran.
+    fn undone(refuses: &str, scripts: &[&str]) -> (Vec<bool>, Vec<String>) {
+        let mut backend = WindowsBackend::new(Fake {
+            refuses: Some(refuses.into()),
+            ..Fake::new()
+        });
+        let undone = scripts
+            .iter()
+            .map(|script| backend.undo(&powershell(script)).is_ok())
+            .collect();
+        (undone, backend.system.ran)
+    }
+
+    #[test]
+    fn an_undo_that_is_refused_fails_while_the_change_is_there() {
+        let scripts = [
+            "Remove-NetRoute -DestinationPrefix 169.254.9.9/32 -InterfaceAlias 'Ethernet 3' -Confirm:$false",
+            "Set-NetIPInterface -InterfaceAlias 'Ethernet 3' -AddressFamily IPv4 -Dhcp Disabled",
+            "Set-NetIPInterface -InterfaceAlias 'Ethernet 3','Ethernet 4' -AddressFamily IPv4 -Forwarding Disabled",
+        ];
+        assert_eq!(undone("Ethernet", &scripts).0, [false; 3]);
+    }
+
+    #[test]
+    fn an_undo_has_nothing_left_to_do_once_the_adapter_or_the_route_has_gone() {
+        let scripts = [
+            "Remove-NetRoute -DestinationPrefix 169.254.9.9/32 -InterfaceAlias 'Ethernet 9' -Confirm:$false",
+            "Remove-NetRoute -DestinationPrefix 169.254.9.8/32 -InterfaceAlias 'Ethernet 3' -Confirm:$false",
+            "New-NetRoute -DestinationPrefix 169.254.9.9/32 -NextHop 0.0.0.0 -InterfaceAlias 'Ethernet 3' -RouteMetric 99 -PolicyStore ActiveStore",
+            "Set-NetIPInterface -InterfaceAlias 'Ethernet 9' -AddressFamily IPv4 -Dhcp Disabled",
+        ];
+        assert_eq!(undone("Ethernet", &scripts), (vec![true; 4], vec![]));
+    }
+
+    #[test]
+    fn forwarding_is_undone_on_the_adapters_that_are_left() {
+        let step = |adapters: &str| {
+            format!(
+                "Set-NetIPInterface -InterfaceAlias {adapters} -AddressFamily IPv4 -Forwarding Disabled"
+            )
+        };
+        let (undone, ran) = undone(
+            "'Ethernet 9'",
+            &[&step("'Ethernet 3','Ethernet 9','Ethernet 4'")],
+        );
+        assert_eq!(undone, [true]);
+        assert_eq!(ran, [step("'Ethernet 3','Ethernet 4'")]);
     }
 }

@@ -1118,7 +1118,7 @@ fn revert_after_a_cable_went(replugged: bool) {
         plug("goes");
     }
 
-    let reverted = journal::revert(&mut Host, link_linux::JOURNAL_PATH);
+    let reverted = journal::revert(&mut Host, &mut backend, link_linux::JOURNAL_PATH);
     assert_eq!(reverted, Ok(changes.len()));
     assert_eq!(run(&["sysctl", "-n", FORWARDING]), before);
     assert_eq!(run(&["ip", "-4", "-o", "addr", "show", "dev", "stays"]), "");

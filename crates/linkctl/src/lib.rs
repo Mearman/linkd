@@ -7,7 +7,7 @@ pub mod measure;
 pub mod notify;
 
 use link_core::journal;
-use link_core::reconcile::{Backend, Capture, reconcile};
+use link_core::reconcile::{Backend, Capture, Revert, reconcile};
 use link_core::system::System;
 use link_core::{Action, Inventory, plan};
 use std::fmt::Write as _;
@@ -151,7 +151,7 @@ fn capture(
 /// Runs one command and returns what to print, or an error message and so a failing exit status.
 pub fn run(
     args: &[String],
-    backend: &mut impl Backend,
+    backend: &mut (impl Backend + Revert),
     system: &mut impl System,
     journal_path: &str,
 ) -> Result<String, String> {
@@ -203,7 +203,7 @@ pub fn run(
         }
         ["capture", directory] => capture(backend, system, directory),
         ["revert"] => {
-            let reverted = journal::revert(system, journal_path)?;
+            let reverted = journal::revert(system, backend, journal_path)?;
             Ok(format!("reverted {reverted} change(s)\n"))
         }
         _ => Err(USAGE.to_owned()),
@@ -221,6 +221,14 @@ mod tests {
     struct Fake {
         inventory: Inventory,
         applied: usize,
+        undone: Vec<String>,
+    }
+
+    impl Revert for Fake {
+        fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+            self.undone.push(step.join(" "));
+            Ok(())
+        }
     }
 
     impl Backend for Fake {
@@ -239,7 +247,6 @@ mod tests {
     #[derive(Default)]
     struct Sys {
         files: BTreeMap<String, String>,
-        ran: Vec<String>,
     }
 
     impl System for Sys {
@@ -251,8 +258,7 @@ mod tests {
             Ok(())
         }
         fn run(&mut self, argv: &[&str]) -> Result<String, String> {
-            self.ran.push(argv.join(" "));
-            Ok(String::new())
+            Err(format!("nothing here runs a command itself: {argv:?}"))
         }
     }
 
@@ -273,6 +279,11 @@ mod tests {
                     Capture::file("present", "/etc/present"),
                     Capture::file("missing", "/etc/missing"),
                 ])
+            }
+        }
+        impl Revert for Capturing {
+            fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+                self.0.undo(step)
             }
         }
         struct Reading(Sys);
@@ -320,6 +331,7 @@ mod tests {
                 ..Inventory::default()
             },
             applied: 0,
+            undone: Vec::new(),
         }
     }
 
@@ -371,7 +383,7 @@ mod tests {
             run(&args(&["revert"]), &mut backend, &mut sys, "/j").unwrap(),
             "reverted 1 change(s)\n"
         );
-        assert_eq!(sys.ran, ["ip addr del x"]);
+        assert_eq!(backend.undone, ["ip addr del x"]);
         assert_eq!(
             run(&args(&["revert"]), &mut backend, &mut sys, "/j").unwrap(),
             "reverted 0 change(s)\n"

@@ -111,7 +111,7 @@ linkctl measure bundle /etc/linkd/measurements.json host-b 2000 '[fe80::1%3]:416
 The output gives each cable's Mbit/s alone, both together, and the decision (`Spread` when together is at least 25 percent above the best single cable). Set `"measurements_file": "/etc/linkd/measurements.json"` in the near host's config and restart `linkd`. Then:
 
 ```sh
-ip route show proto 99    # Linux: one route to the third host with a nexthop per cable
+ip route show proto 99    # Linux: one route to each address of the second and third hosts, with a nexthop per cable
 ```
 
-Run a few parallel TCP streams from the near host to the third and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. `linkd` spreads only on Linux: macOS routes a destination through one gateway and Windows is not given spread routes, so on those hosts the measurement is recorded and ignored. Spreading applies to traffic relayed through the pair, not to traffic addressed to the peer's own cable address, which uses the one cable that address belongs to. Whether real cables gain from it is what this run decides.
+Run a few parallel TCP streams from the near host to the second, then to the third, and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. `linkd` spreads only on Linux: macOS routes a destination through one gateway and Windows is not given spread routes, so on those hosts the measurement is recorded and ignored. Whether real cables gain from it is what this run decides.

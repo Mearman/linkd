@@ -1,7 +1,7 @@
 name: release
 
 # Every push to main is a release candidate. The version comes from the conventional commits since
-# the last v* tag (packaging/next-version.sh); a push with nothing to release stops after the first
+# the last v* tag (`xtask next-version`); a push with nothing to release stops after the first
 # job. A release is created, and its tag with it, only after every platform has built.
 on:
   push:
@@ -25,7 +25,11 @@ jobs:
         with:
           fetch-depth: 0
       - id: next
-        run: echo "version=$(sh packaging/next-version.sh)" >> "$GITHUB_OUTPUT"
+        # Assigned on its own line so a failing command fails the job instead of reading as "no
+        # release".
+        run: |
+          version="$(cargo run -q --locked -p xtask -- next-version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -99,8 +103,8 @@ jobs:
       - name: Write the Homebrew formula and the Scoop manifest
         run: |
           tag="v${{ needs.version.outputs.version }}"
-          sh packaging/formula.sh "$tag" "$GITHUB_REPOSITORY" sums > Formula/linkd.rb
-          sh packaging/scoop.sh "$tag" "$GITHUB_REPOSITORY" sums > bucket/linkd.json
+          cargo run -q --locked -p xtask -- formula "$tag" "$GITHUB_REPOSITORY" sums > Formula/linkd.rb
+          cargo run -q --locked -p xtask -- scoop "$tag" "$GITHUB_REPOSITORY" sums > bucket/linkd.json
       - name: Commit them
         run: |
           git config user.name "github-actions[bot]"

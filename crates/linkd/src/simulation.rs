@@ -327,17 +327,30 @@ fn a_machine_routes_to_a_far_machine_via_its_neighbour_and_only_relays_forward()
     let net = cabled(&["A", "B", "C"], &line);
     let a = net.nodes["A"].desired_routing();
     assert!(!a.forwarding, "A is an end of the line and relays nothing");
-    assert_eq!(a.routes.len(), 1);
-    assert_eq!(a.routes[0].destination, address("C", 1));
+    let route = |destination, via, interface: &str| RouteEntry {
+        destination,
+        via,
+        interface: interface.into(),
+    };
     assert_eq!(
-        a.routes[0].via,
-        address("B", 0),
-        "via B's address on the A-B cable"
+        a.routes,
+        [
+            route(address("B", 0), address("B", 0), "if0"),
+            route(address("B", 1), address("B", 0), "if0"),
+            route(address("C", 1), address("B", 0), "if0"),
+        ],
+        "B's address on the A-B cable is on the link; everything beyond it is via that address"
     );
-    assert_eq!(a.routes[0].interface, "if0");
     let b = net.nodes["B"].desired_routing();
     assert!(b.forwarding, "B sits between A and C");
-    assert!(b.routes.is_empty(), "B reaches both ends directly");
+    assert_eq!(
+        b.routes,
+        [
+            route(address("A", 0), address("A", 0), "if0"),
+            route(address("C", 1), address("C", 1), "if1"),
+        ],
+        "each end is on its own cable, though both cables use one network"
+    );
 }
 
 #[test]
@@ -483,16 +496,30 @@ fn a_route_through_a_neighbour_never_uses_a_cable_that_is_down() {
 }
 
 #[test]
-fn traffic_through_a_pair_is_spread_over_every_up_cable_only_when_marked() {
+fn traffic_to_a_peer_and_through_it_is_spread_over_equal_cables_only_when_marked() {
     let mut net = parallel_cables();
+    net.measure(1, true, 1);
     assert!(
         net.nodes["A"].desired_routing().spread.is_empty(),
         "nothing is spread until a measurement says so"
     );
     net.nodes.get_mut("A").unwrap().set_spread("B", true);
     let desired = net.nodes["A"].desired_routing();
-    // C has an address on each of its cables, and every one is reached through B.
-    assert_eq!(desired.spread.len(), 2);
+    // B has an address on each of its three cables, and C one on each of its two.
+    assert_eq!(
+        desired
+            .spread
+            .iter()
+            .map(|r| r.destination)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            address("B", 0),
+            address("B", 1),
+            address("B", 2),
+            address("C", 2),
+            address("C", 4)
+        ])
+    );
     assert!(desired.spread.iter().all(|r| r.hops.len() == 2));
     let route = desired
         .spread
@@ -510,11 +537,63 @@ fn traffic_through_a_pair_is_spread_over_every_up_cable_only_when_marked() {
     assert_eq!(route.hops[0].via, address("B", 0));
     assert_eq!(route.hops[1].via, address("B", 1));
     assert!(
-        desired
-            .routes
+        desired.routes.iter().all(|r| desired
+            .spread
             .iter()
-            .all(|r| r.destination != address("C", 2)),
+            .all(|s| s.destination != r.destination)),
         "a destination is either spread or single, never both"
+    );
+}
+
+#[test]
+fn a_slower_cable_is_no_part_of_a_spread() {
+    let mut net = parallel_cables();
+    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    let desired = net.nodes["A"].desired_routing();
+    assert!(
+        desired.spread.is_empty(),
+        "one cable is faster, so there is nothing to spread over"
+    );
+    assert!(desired.routes.contains(&RouteEntry {
+        destination: address("B", 1),
+        via: address("B", 1),
+        interface: "if1".into(),
+    }));
+}
+
+#[test]
+fn a_lan_between_the_same_machines_is_no_part_of_a_spread() {
+    let mut net = Net::new(&["A", "B"]);
+    net.connect(&["A", "B"]);
+    net.connect_lan(&["A", "B"]);
+    net.start();
+    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    let one_cable = net.nodes["A"].desired_routing();
+    assert!(
+        one_cable.spread.is_empty(),
+        "a cable and a LAN are not two cables: {:?}",
+        one_cable.spread
+    );
+    let second = net.connect(&["A", "B"]);
+    net.start();
+    let two_cables = net.nodes["A"].desired_routing();
+    assert!(!two_cables.spread.is_empty());
+    for route in &two_cables.spread {
+        assert_eq!(
+            route
+                .hops
+                .iter()
+                .map(|h| h.interface.clone())
+                .collect::<Vec<_>>(),
+            ["if0".to_owned(), format!("if{second}")]
+        );
+    }
+    assert!(
+        two_cables
+            .spread
+            .iter()
+            .all(|r| r.destination != lan_address("B")),
+        "the peer's LAN address stays on the LAN"
     );
 }
 

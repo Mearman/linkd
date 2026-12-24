@@ -332,23 +332,33 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
                     .inventory
                     .routes
                     .iter()
-                    .filter(|r| r.interface == iface.name)
+                    // A route to the neighbour's own address leads through no one.
+                    .filter(|r| r.interface == iface.name && !r.is_on_link())
                     .map(|r| TransitRoute {
                         destination: r.destination,
                         via: r.via,
                     })
                     // A spread route leaves through every cable it has a next hop on, so each
-                    // of those underlays carries it.
-                    .chain(state.inventory.spread.iter().flat_map(|route| {
-                        route
-                            .hops
+                    // of those underlays carries it, unless it leads to the neighbour itself.
+                    .chain(
+                        state
+                            .inventory
+                            .spread
                             .iter()
-                            .filter(|hop| hop.interface == iface.name)
-                            .map(|hop| TransitRoute {
-                                destination: route.destination,
-                                via: hop.via,
+                            .filter(|route| {
+                                route.hops.iter().all(|hop| hop.via != route.destination)
                             })
-                    }))
+                            .flat_map(|route| {
+                                route
+                                    .hops
+                                    .iter()
+                                    .filter(|hop| hop.interface == iface.name)
+                                    .map(|hop| TransitRoute {
+                                        destination: route.destination,
+                                        via: hop.via,
+                                    })
+                            }),
+                    )
                     .collect(),
             });
         }

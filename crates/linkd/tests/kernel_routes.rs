@@ -36,7 +36,8 @@ mod macos {
     use link_core::{NextHop, SpreadRoute};
     use link_macos::MacBackend;
     use std::collections::BTreeMap;
-    use std::net::TcpStream;
+    use std::net::{TcpStream, UdpSocket};
+    use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -101,39 +102,30 @@ mod macos {
             .to_owned()
     }
 
-    /// Records the openings of connections to an address that arrive at one end of a cable.
-    fn record(interface: &str, address: Ipv4Addr) -> Child {
+    /// Records the packets a `tcpdump` expression selects that arrive at one end of a cable.
+    fn record(interface: &str, packets: &str) -> Child {
         Command::new("tcpdump")
             .args(["-n", "-q", "-l", "--immediate-mode", "-i", interface])
-            .arg(format!(
-                "tcp[tcpflags] & tcp-syn != 0 and dst host {address}"
-            ))
+            .arg(packets)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
     }
 
-    /// Opens `count` connections to an address where nobody answers, and returns how many times each
-    /// asked on each cable, by source port. macOS asks again after a second, so one that kept to
-    /// its cable asked there more than once and never on the other.
-    fn openings(address: Ipv4Addr, count: usize) -> [BTreeMap<String, usize>; 2] {
-        let recorders = CABLES.map(|(_, far)| record(far, address));
+    /// How many of the packets that `send` causes and the `tcpdump` expression selects arrive on each
+    /// cable, by source port.
+    fn arrivals(packets: &str, send: impl FnOnce()) -> [BTreeMap<String, usize>; 2] {
+        let recorders = CABLES.map(|(_, far)| record(far, packets));
         std::thread::sleep(Duration::from_secs(2));
-        std::thread::scope(|scope| {
-            for _ in 0..count {
-                scope.spawn(|| {
-                    let to = (address, 9000).into();
-                    TcpStream::connect_timeout(&to, Duration::from_millis(2500)).unwrap_err()
-                });
-            }
-        });
+        send();
+        std::thread::sleep(Duration::from_secs(1));
         recorders.map(|mut recorder| {
             recorder.kill().unwrap();
             let output = recorder.wait_with_output().unwrap();
             let mut ports = BTreeMap::new();
             for line in String::from_utf8_lossy(&output.stdout).lines() {
-                // `<time> IP <address>.<port> > <address>.<port>: tcp 0`
+                // `<time> IP <address>.<port> > <address>.<port>: <protocol and length>`
                 let from = line.split(' ').nth(2).unwrap();
                 let (_, port) = from.rsplit_once('.').unwrap();
                 *ports.entry(port.to_owned()).or_default() += 1;
@@ -142,20 +134,55 @@ mod macos {
         })
     }
 
+    /// Opens `count` connections to an address where nobody answers. macOS asks again after a second,
+    /// so each connection sends more than one packet.
+    fn connections(address: Ipv4Addr, count: usize) -> [BTreeMap<String, usize>; 2] {
+        let openings = format!("tcp[tcpflags] & tcp-syn != 0 and dst host {address}");
+        arrivals(&openings, || {
+            std::thread::scope(|scope| {
+                for _ in 0..count {
+                    scope.spawn(|| {
+                        let to = (address, 9000).into();
+                        TcpStream::connect_timeout(&to, Duration::from_millis(2500)).unwrap_err()
+                    });
+                }
+            });
+        })
+    }
+
+    /// Sends three datagrams to an address from each of `count` sockets, every socket in turn.
+    fn datagrams(address: Ipv4Addr, count: usize) -> [BTreeMap<String, usize>; 2] {
+        arrivals(&format!("udp and dst host {address}"), || {
+            let sockets: Vec<UdpSocket> = (0..count)
+                .map(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap())
+                .collect();
+            for _ in 0..3 {
+                for socket in &sockets {
+                    socket.send_to(b"linkd", (address, 9000)).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    }
+
     fn filter_status() -> String {
         let info = Host.run(&["pfctl", "-s", "info"]).unwrap();
         info.split_whitespace().nth(1).unwrap().to_owned()
     }
 
-    #[test]
-    #[ignore = "needs root; creates interfaces and changes routes and packet filter rules"]
-    fn the_connections_to_one_address_use_both_cables_and_each_keeps_to_its_own() {
-        const CONNECTIONS: usize = 32;
-        let _cables = Cables::plug();
+    /// Sends a number of flows to an address and returns the packets of each on each cable.
+    type Sender = fn(Ipv4Addr, usize) -> [BTreeMap<String, usize>; 2];
+
+    const SENDERS: [(&str, Sender); 2] = [("TCP", connections), ("UDP", datagrams)];
+
+    /// The peer's address on each cable.
+    const PEER: [[u8; 4]; 2] = [[169, 254, 70, 9], [169, 254, 72, 9]];
+
+    /// Routes each of the peer's addresses over its own cable, and returns those routes with a spread
+    /// of the first address over both.
+    fn pin(backend: &mut MacBackend<Host>) -> (Vec<RouteEntry>, SpreadRoute) {
         let [(first, _), (second, _)] = CABLES;
-        let (near, far) = ([169, 254, 70, 9], [169, 254, 72, 9]);
-        let filter = filter_status();
-        let mut backend = MacBackend::new(Host);
+        let [near, far] = PEER;
         let pins = [route(near, near, first), route(far, far, second)];
         for pin in &pins {
             backend.apply(&Action::AddRoute(pin.clone())).unwrap();
@@ -166,9 +193,6 @@ mod macos {
             Host.run(&["arp", "-s", &address, mac, "ifscope", &pin.interface])
                 .unwrap();
         }
-        let [on_first, on_second] = openings(near.into(), CONNECTIONS);
-        assert_eq!((on_first.len(), on_second.len()), (CONNECTIONS, 0));
-
         let spread = SpreadRoute {
             destination: near.into(),
             hops: pins
@@ -179,30 +203,117 @@ mod macos {
                 })
                 .collect(),
         };
+        (pins.to_vec(), spread)
+    }
+
+    #[test]
+    #[ignore = "needs root; creates interfaces and changes routes and packet filter rules"]
+    fn the_flows_to_one_address_use_both_cables_and_each_keeps_to_its_own() {
+        const FLOWS: usize = 32;
+        let _cables = Cables::plug();
+        let near = PEER[0].into();
+        let filter = filter_status();
+        let mut backend = MacBackend::new(Host);
+        let (pins, spread) = pin(&mut backend);
+        for (protocol, send) in SENDERS {
+            let [on_first, on_second] = send(near, FLOWS);
+            assert_eq!((on_first.len(), on_second.len()), (FLOWS, 0), "{protocol}");
+        }
+
         backend
             .apply(&Action::AddSpreadRoute(spread.clone()))
             .unwrap();
         assert_eq!(backend.inventory().unwrap().spread, [spread]);
         assert_eq!(owned(&mut backend), pins, "the routes stay under the rules");
-        let [on_first, on_second] = openings(near.into(), CONNECTIONS);
-        assert_eq!(
-            (on_first.len(), on_second.len()),
-            (CONNECTIONS / 2, CONNECTIONS / 2),
-            "{on_first:?} {on_second:?}"
-        );
-        assert!(
-            on_first.keys().all(|port| !on_second.contains_key(port)),
-            "a connection changed cables: {on_first:?} {on_second:?}"
-        );
-        assert!(
-            on_first.values().chain(on_second.values()).all(|n| *n > 1),
-            "a connection asked only once, so nothing shows that it keeps to its cable"
-        );
+        for (protocol, send) in SENDERS {
+            let [on_first, on_second] = send(near, FLOWS);
+            assert_eq!(
+                (on_first.len(), on_second.len()),
+                (FLOWS / 2, FLOWS / 2),
+                "{protocol}: {on_first:?} {on_second:?}"
+            );
+            assert!(
+                on_first.keys().all(|port| !on_second.contains_key(port)),
+                "a {protocol} flow changed cables: {on_first:?} {on_second:?}"
+            );
+            assert!(
+                on_first.values().chain(on_second.values()).all(|n| *n > 1),
+                "a {protocol} flow sent only one packet, so nothing shows that it keeps to its cable"
+            );
+        }
 
         journal::revert(&mut Host, &mut backend, link_macos::JOURNAL_PATH).unwrap();
         assert_eq!(backend.inventory().unwrap().spread, []);
         assert_eq!(owned(&mut backend), []);
         assert_eq!(filter_status(), filter, "the filter is left as it was");
+    }
+
+    /// The user's own packet filter rules, loaded after macOS's. The system's rules come back at the end,
+    /// with the filter off.
+    struct UsersRules {
+        file: PathBuf,
+    }
+
+    impl UsersRules {
+        fn load(rules: &str) -> Self {
+            let users = UsersRules {
+                file: std::env::temp_dir().join("linkd-users-pf.conf"),
+            };
+            let system = std::fs::read_to_string("/etc/pf.conf").unwrap();
+            std::fs::write(&users.file, format!("{system}\n{rules}\n")).unwrap();
+            Host.run(&["pfctl", "-f", users.file.to_str().unwrap()])
+                .unwrap();
+            users
+        }
+    }
+
+    impl Drop for UsersRules {
+        fn drop(&mut self) {
+            let _ = Host.run(&["pfctl", "-d"]);
+            let _ = Host.run(&["pfctl", "-f", "/etc/pf.conf"]);
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root; creates interfaces and changes routes and packet filter rules"]
+    fn a_revert_leaves_the_filter_on_or_off_and_the_users_rules_as_they_were() {
+        let _cables = Cables::plug();
+        let far = PEER[1].into();
+        let _rules = UsersRules::load(&format!(
+            "block drop out quick inet proto udp from any to {far}"
+        ));
+        // Whether the user's rule is enforced: it blocks what the route sends over the second cable.
+        let blocked = || {
+            let [on_first, on_second] = datagrams(far, 4);
+            assert_eq!(on_first.len(), 0);
+            on_second.is_empty()
+        };
+        let main_rules = || Host.run(&["pfctl", "-s", "rules"]).unwrap();
+        let rules = main_rules();
+        for on in [false, true] {
+            if on {
+                Host.run(&["pfctl", "-e"]).unwrap();
+            }
+            let status = filter_status();
+            assert_eq!(status, if on { "Enabled" } else { "Disabled" });
+            let mut backend = MacBackend::new(Host);
+            let (_, spread) = pin(&mut backend);
+            assert_eq!(blocked(), on);
+            backend
+                .apply(&Action::AddSpreadRoute(spread.clone()))
+                .unwrap();
+            assert_eq!(backend.inventory().unwrap().spread, [spread]);
+            assert!(blocked(), "a filter that is on enforces every rule loaded");
+
+            // The rules of the user's that are loaded outlast the revert, and so does what they do.
+            journal::revert(&mut Host, &mut backend, link_macos::JOURNAL_PATH).unwrap();
+            assert_eq!(filter_status(), status);
+            assert_eq!(main_rules(), rules);
+            pin(&mut backend);
+            assert_eq!(blocked(), on);
+            journal::revert(&mut Host, &mut backend, link_macos::JOURNAL_PATH).unwrap();
+        }
     }
 
     #[test]

@@ -473,3 +473,14 @@ fn two_cables_between_a_pair_do_not_echo_adverts_forever() {
         net.deliveries
     );
 }
+
+#[test]
+fn a_machine_does_not_become_its_own_neighbour_when_multicast_loops_its_hello_back() {
+    let mut node = Node::new("A", key("A"), []);
+    node.add_interface("if0");
+    for hello in node.hellos() {
+        assert!(node.receive(&hello.interface, &hello.bytes).is_empty());
+    }
+    assert!(node.neighbours().is_empty());
+    assert!(node.links().is_empty());
+}

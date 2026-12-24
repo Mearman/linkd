@@ -259,13 +259,16 @@ impl<S: System> Backend for MacBackend<S> {
         for (_, device) in candidates {
             let ifconfig = self.run(&["ifconfig", &device])?;
             let carrier = ifconfig.lines().any(|l| l.trim() == "status: active");
+            // Direct-link candidates hold no address, or the link-local one DHCP self-assigns when
+            // no server answers; an adapter with a lease is on a LAN.
+            let address = ifconfig_address(&ifconfig);
             if carrier
-                && ifconfig_address(&ifconfig).is_none()
+                && address.is_none_or(|a| a.is_link_local())
                 && default_interface.as_deref() != Some(device.as_str())
             {
                 interfaces.push(Interface {
                     carrier,
-                    address: None,
+                    address: address.map(|a| (a, AddressSource::Automatic)),
                     default_route: false,
                     speed_mbps: None,
                     medium: Some(Medium::DirectEthernet),
@@ -697,6 +700,26 @@ mod tests {
         assert!(ethernet_names(&inv).contains(&("en9".to_owned(), Some(Medium::DirectEthernet))));
         let en9 = inv.interfaces.iter().find(|i| i.name == "en9").unwrap();
         assert!(en9.carrier && en9.address.is_none() && !en9.default_route);
+    }
+
+    #[test]
+    fn an_adapter_that_has_taken_a_link_local_address_stays_a_direct_link_and_needs_nothing() {
+        // The state after AssignLinkLocal: DHCP found no server and macOS self-assigned.
+        let text = ACTIVE_NO_ADDRESS.replace(
+            "\tstatus: active\n",
+            "\tinet 169.254.7.7 netmask 0xffff0000 broadcast 169.254.255.255\n\tstatus: active\n",
+        );
+        let mut backend = with_usb_lan(&text);
+        let inv = backend.inventory().unwrap();
+        let en9 = inv.interfaces.iter().find(|i| i.name == "en9").unwrap();
+        assert_eq!(en9.medium, Some(Medium::DirectEthernet));
+        assert!(en9.address.is_some_and(|(a, _)| a.is_link_local()));
+        assert!(
+            link_core::reconcile::reconcile(&mut backend)
+                .unwrap()
+                .applied
+                .is_empty()
+        );
     }
 
     #[test]

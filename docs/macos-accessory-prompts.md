@@ -14,8 +14,15 @@ A capture, taken on a Mac while an accessory is waiting for approval and again a
 
 ## The detector in the macOS backend
 
-The backend lists a Mac network function (Apple vendor id, product ids 0x1902, 0x1903, 0x1905) found anywhere in `system_profiler SPUSBDataType -json` as a blocked accessory when no hardware port with USB in its name exists. This is a hypothesis built from the documented shape of that output and the Mac network ids; its fixtures are synthetic, not captured from a blocked accessory, and a capture as described above is what confirms or corrects it.
+The backend lists a Mac network function (Apple vendor id, product ids 0x1902, 0x1903, 0x1905) found anywhere in `system_profiler SPUSBDataType -json` as a blocked accessory when no hardware port with USB in its name exists. It reads the USB bus before it decides there is no bridge or adapter to report, because an accessory waiting for approval is the case where neither exists, and it reads the bus only when no USB hardware port could explain the function. This is a hypothesis built from the documented shape of that output and the Mac network ids; its fixtures are synthetic, not captured from a blocked accessory, and a capture as described above is what confirms or corrects it.
+
+## From the daemon to the user
+
+The daemon runs as root and cannot show anything in a user's session. It publishes a snapshot (`link-status`: interfaces, neighbours, findings, blocked accessories, transport failures) to a file whenever it changes, `/var/run/linkd-status.json` unless the configuration's `status_file` names another path, and `linkctl notify` reads it as the user.
+
+- `linkctl notify [status-file]` shows one notification for each blocked accessory it has not already announced, naming the step: approve the accessory prompt, or change Allow accessories to connect in System Settings. It remembers what it announced in `~/Library/Application Support/linkd/notified`, so an accessory that goes away and returns is announced again. The device name reaches `osascript` as an argument after `--`, never inside the script text.
+- `linkctl notify install [status-file]` writes a LaunchAgent (`io.github.mearman.linkd.notify`) that runs the one-shot at load and every 30 seconds, and loads it into the user's session with `launchctl bootstrap gui/<uid>`; `linkctl notify uninstall` unloads and removes it.
 
 ## Status
 
-Verification against a real capture is deliberately deferred. The detector and its synthetic fixtures stay as they are until a capture exists; replacing the fixtures with the capture is the whole task.
+The detector, the status file, the notifier and the LaunchAgent text are exercised against fakes. What needs a Mac and a person at it: a real capture while an accessory waits for approval (to replace the synthetic detector fixtures), the notification appearing, and the LaunchAgent loading. Run `linkctl notify install` as the logged-in user, plug in a Mac over USB-C with the setting at Ask every time, and expect one notification; approving the prompt clears the entry on the next run.

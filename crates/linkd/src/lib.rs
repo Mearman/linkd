@@ -113,6 +113,20 @@ impl Node {
         self.advertise()
     }
 
+    /// This machine's name.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// Every peer heard directly with the state this node holds for the link: interface, peer,
+    /// whether it is up and its cost.
+    pub fn links(&self) -> Vec<(String, String, bool, u32)> {
+        self.direct
+            .iter()
+            .map(|((interface, peer), n)| (interface.clone(), peer.clone(), n.up, n.cost))
+            .collect()
+    }
+
     /// The peers heard directly, as (interface, peer) pairs.
     pub fn neighbours(&self) -> Vec<(String, String)> {
         self.direct.keys().cloned().collect()

@@ -9,6 +9,7 @@ use crate::{Node, Send};
 use link_core::probe::{Health, Sample};
 use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
 use link_core::{Diagnosis, Inventory};
+use link_status::{InterfaceStatus, NeighbourStatus, Status};
 use std::collections::BTreeMap;
 
 /// Measures one link to one peer.
@@ -70,6 +71,8 @@ pub struct Daemon<B: Backend, P: Prober> {
     ticks: u64,
     forwarding_owned: bool,
     diagnoses: Vec<Diagnosis>,
+    /// What the last tick read from the host.
+    inventory: Inventory,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -82,12 +85,48 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             ticks: 0,
             forwarding_owned: false,
             diagnoses: Vec::new(),
+            inventory: Inventory::default(),
         }
     }
 
     /// What the last tick found wrong and could not fix.
     pub fn diagnoses(&self) -> &[Diagnosis] {
         &self.diagnoses
+    }
+
+    /// What this daemon knows, for tools on the same host: the interfaces and neighbours, what it
+    /// found wrong and could not fix, and the devices the host blocks. `transport_failures` are
+    /// the interfaces the transport could not serve, which the daemon itself never sees.
+    pub fn status(&self, transport_failures: &[String]) -> Status {
+        Status {
+            machine: self.node.machine().to_owned(),
+            interfaces: self
+                .inventory
+                .interfaces
+                .iter()
+                .map(|i| InterfaceStatus {
+                    name: i.name.clone(),
+                    medium: i.medium.map(|m| format!("{m:?}")),
+                    carrier: i.carrier,
+                    address: i.address.map(|(a, _)| format!("{}/{}", a.ip, a.prefix)),
+                    speed_mbps: i.speed_mbps,
+                })
+                .collect(),
+            neighbours: self
+                .node
+                .links()
+                .into_iter()
+                .map(|(interface, peer, up, cost)| NeighbourStatus {
+                    interface,
+                    peer,
+                    up,
+                    cost,
+                })
+                .collect(),
+            diagnoses: self.diagnoses.iter().map(ToString::to_string).collect(),
+            blocked_accessories: self.inventory.blocked_accessories.clone(),
+            transport_failures: transport_failures.to_vec(),
+        }
     }
 
     pub fn node(&self) -> &Node {
@@ -104,8 +143,9 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
     /// as complete.
     pub fn tick(&mut self) -> Result<Vec<Send>, BackendError> {
         self.diagnoses = reconcile(&mut self.backend)?.diagnoses;
-        let inventory = self.backend.inventory()?;
-        self.prober.observe(&inventory);
+        self.inventory = self.backend.inventory()?;
+        let inventory = &self.inventory;
+        self.prober.observe(inventory);
         let mut out = Vec::new();
         // The interfaces follow the host: a cable plugged in later is joined, and one that went
         // away or stopped being a direct link is dropped with its neighbours.
@@ -275,6 +315,42 @@ pub(crate) mod tests {
         let out = d.tick().unwrap();
         assert!(out.iter().all(|s| s.interface == "bridge0"));
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn the_status_reports_interfaces_neighbours_findings_and_blocked_accessories() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.backend.inventory.blocked_accessories = vec!["Mac".to_owned()];
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        let status = d.status(&["en9: not found".to_owned()]);
+        assert_eq!(status.machine, "A");
+        assert_eq!(status.interfaces.len(), 1);
+        assert_eq!(status.interfaces[0].name, "bridge0");
+        assert_eq!(status.interfaces[0].medium.as_deref(), Some("Thunderbolt"));
+        assert_eq!(
+            status.interfaces[0].address.as_deref(),
+            Some("169.254.1.1/16")
+        );
+        assert_eq!(status.neighbours.len(), 1);
+        assert_eq!(
+            (status.neighbours[0].peer.as_str(), status.neighbours[0].up),
+            ("B", true)
+        );
+        assert_eq!(status.blocked_accessories, ["Mac"]);
+        assert_eq!(
+            status.diagnoses,
+            ["Mac: blocked; approve it in the accessory prompt or in Privacy and Security"]
+        );
+        assert_eq!(status.transport_failures, ["en9: not found"]);
+    }
+
+    #[test]
+    fn a_status_before_the_first_tick_has_nothing_to_report() {
+        let d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        let status = d.status(&[]);
+        assert_eq!(status.machine, "A");
+        assert!(status.interfaces.is_empty() && status.neighbours.is_empty());
     }
 
     #[test]

@@ -66,3 +66,19 @@ linkctl capture after
 ```
 
 Compare `ip-addr.json` and `nm-active` between the two directories (`diff -r before after`), and watch whether the link-local address stays through a transfer while NetworkManager retries the lease.
+
+## macOS blocked accessory and its notification
+
+On an Apple-silicon Mac whose Allow accessories to connect setting is Ask every time (Privacy and Security), with a second Mac and a USB-C cable, and with a person at the first Mac:
+
+```sh
+linkctl notify install
+linkctl capture before
+sudo linkd /path/to/config.json
+# plug the cable in and leave the accessory prompt unanswered
+linkctl capture waiting
+# approve the prompt
+linkctl capture approved
+```
+
+Expect one notification naming the accessory and the step while the prompt waits, and none after approval. `diff -r before waiting` and `diff -r waiting approved` show what the USB bus, `ioreg` and the unified log print in each state (`usb-profile.json`, `ioreg-usb`, `usb-log`); that difference is what replaces the synthetic fixtures behind the detector. `linkctl notify uninstall` removes the agent afterwards.

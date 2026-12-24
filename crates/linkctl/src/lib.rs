@@ -3,14 +3,15 @@
 //! The commands are generic over a [`Backend`] and a [`System`], so they are tested with fakes.
 //! Nothing changes the host unless `configure` is given `--apply` or the command is `revert`.
 
+pub mod notify;
+
 use link_core::journal;
 use link_core::reconcile::{Backend, Capture, reconcile};
 use link_core::system::System;
-use link_core::{Action, Diagnosis, Inventory, plan};
+use link_core::{Action, Inventory, plan};
 use std::fmt::Write as _;
 
-const USAGE: &str =
-    "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert|capture <directory>>";
+const USAGE: &str = "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert|capture <directory>|notify [install|uninstall] [status-file]>";
 
 /// The links as JSON, for launchers and tools that read it instead of parsing text.
 fn status_json(inventory: &Inventory) -> String {
@@ -100,31 +101,6 @@ fn describe(inventory: &Inventory) -> String {
     out
 }
 
-fn diagnosis_text(d: &Diagnosis) -> String {
-    match d {
-        Diagnosis::NoPeer { interface } => format!("{interface}: no peer on the cable"),
-        Diagnosis::UsbDegraded {
-            interface,
-            speed_mbps,
-        } => format!(
-            "{interface}: trained at {speed_mbps} Mbit/s, so only the USB 2 pair is in use; turn the plug over"
-        ),
-        Diagnosis::RdmaPortNotActive {
-            device,
-            interface,
-            state,
-        } => format!(
-            "{interface}: RDMA device {device} is {state}, not ACTIVE; check the cable and the peer's port"
-        ),
-        Diagnosis::RdmaAddressMissing { device, interface } => format!(
-            "{interface}: RDMA device {device} has no RoCE v2 entry for the interface address"
-        ),
-        Diagnosis::AccessoryBlocked { device } => format!(
-            "{device}: blocked; approve it in the accessory prompt or in Privacy and Security"
-        ),
-    }
-}
-
 fn action_text(a: &Action) -> String {
     format!("{a:?}")
 }
@@ -163,7 +139,7 @@ fn capture(
     let plan = plan(&inventory);
     let mut diagnosis = String::new();
     for d in &plan.diagnoses {
-        let _ = writeln!(diagnosis, "{}", diagnosis_text(d));
+        let _ = writeln!(diagnosis, "{}", d);
     }
     system.write(&format!("{directory}/linkctl-diagnose"), &diagnosis)?;
     Ok(format!(
@@ -198,7 +174,7 @@ pub fn run(
             let plan = plan(&backend.inventory().map_err(|e| e.0)?);
             let mut out = String::new();
             for d in &plan.diagnoses {
-                let _ = writeln!(out, "{}", diagnosis_text(d));
+                let _ = writeln!(out, "{}", d);
             }
             for a in &plan.actions {
                 let _ = writeln!(out, "would apply: {}", action_text(a));
@@ -220,7 +196,7 @@ pub fn run(
             let outcome = reconcile(backend).map_err(|e| e.0)?;
             let mut out = format!("applied {} change(s)\n", outcome.applied.len());
             for d in &outcome.diagnoses {
-                let _ = writeln!(out, "{}", diagnosis_text(d));
+                let _ = writeln!(out, "{}", d);
             }
             Ok(out)
         }

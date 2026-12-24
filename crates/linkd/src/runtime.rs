@@ -53,6 +53,11 @@ impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
         &self.transport_failures
     }
 
+    /// The daemon's status with the transport's failures filled in.
+    pub fn status(&self) -> link_status::Status {
+        self.daemon.status(&self.transport_failures)
+    }
+
     pub fn daemon(&self) -> &Daemon<B, P> {
         &self.daemon
     }

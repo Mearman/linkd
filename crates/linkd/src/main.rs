@@ -99,8 +99,27 @@ fn start() -> Result<(), String> {
     let daemon = Daemon::new(node, backend, CarrierProber::default());
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);
     let mut reported = Vec::new();
+    let mut published = None;
+    let mut publish_error = None;
     loop {
         runtime.step().map_err(|e| e.0)?;
+        // Tools on this host read the status file, so it is replaced whenever the status changes. A
+        // failure to write it does not stop the daemon, which still serves its links, but is said
+        // once per distinct error.
+        let status = runtime.status();
+        if published.as_ref() != Some(&status) {
+            match link_status::publish(&config.status_file, &status) {
+                Ok(()) => {
+                    published = Some(status);
+                    publish_error = None;
+                }
+                Err(error) if publish_error.as_ref() != Some(&error) => {
+                    eprintln!("linkd: {error}");
+                    publish_error = Some(error);
+                }
+                Err(_) => {}
+            }
+        }
         // An interface the transport cannot serve is retried every tick, so say so once per change.
         if runtime.transport_failures() != reported.as_slice() {
             reported = runtime.transport_failures().to_vec();

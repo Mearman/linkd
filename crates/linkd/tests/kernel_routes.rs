@@ -146,7 +146,7 @@ mod windows {
         // An adapter that is up and does not carry the default route, so the host stays reachable.
         let adapter = powershell(
             "$uplinks = (Get-NetRoute -DestinationPrefix 0.0.0.0/0).InterfaceIndex; \
-             (Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -notin $uplinks } | Select-Object -First 1).Name",
+             (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -notin $uplinks } | Select-Object -First 1).Name",
         );
         assert!(!adapter.is_empty(), "no adapter to test with");
         powershell(&format!(

@@ -58,8 +58,8 @@ const IP_ROUTE_OWNED: &[&str] = &["ip", "-j", "route", "show", "proto", ROUTE_PR
 const MULTIPATH_HASH: &str = "net.ipv4.fib_multipath_hash_policy";
 const MULTIPATH_HASH_L4: &str = "1";
 
-/// A route linkd owns as `ip -j route` prints it: a single next hop carries `gateway` and `dev`,
-/// a multipath route carries them per entry of `nexthops` instead.
+/// A route linkd owns as `ip -j route` prints it: a single next hop carries `gateway` and `dev`, a
+/// route to an address on the link carries `dev` alone, and a multipath route carries them per entry of `nexthops` instead.
 #[derive(Deserialize)]
 struct OwnedRoute {
     dst: String,
@@ -73,6 +73,27 @@ struct OwnedRoute {
 struct OwnedNextHop {
     gateway: String,
     dev: String,
+}
+
+/// The `ip route replace` arguments that install a single route. A neighbour's own address is on
+/// the link, so its route names the interface and no gateway.
+fn route_arguments(route: &RouteEntry) -> Vec<String> {
+    let destination = format!("{}/32", route.destination);
+    let via = route.via.to_string();
+    let hop: &[&str] = if route.is_on_link() {
+        &["dev", &route.interface, "scope", "link"]
+    } else {
+        &["via", &via, "dev", &route.interface]
+    };
+    [
+        &["ip", "route", "replace", &destination],
+        hop,
+        &["proto", ROUTE_PROTOCOL],
+    ]
+    .concat()
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// The `ip route replace` arguments that install a spread route with equal weights.
@@ -350,13 +371,16 @@ impl<S: System> Backend for LinuxBackend<S> {
                 continue;
             };
             if route.nexthops.is_empty() {
-                if let (Some(gateway), Some(dev)) = (route.gateway, route.dev)
-                    && let Ok(via) = gateway.parse()
-                {
+                // A route with no gateway leads to an address on the link itself.
+                let via = match route.gateway {
+                    Some(gateway) => gateway.parse().ok(),
+                    None => Some(destination),
+                };
+                if let (Some(via), Some(interface)) = (via, route.dev) {
                     routes.push(RouteEntry {
                         destination,
                         via,
-                        interface: dev,
+                        interface,
                     });
                 }
                 continue;
@@ -508,38 +532,16 @@ impl<S: System> Backend for LinuxBackend<S> {
                     ])],
                 };
                 self.journal(&undo)?;
-                self.system
-                    .run(&[
-                        "ip",
-                        "route",
-                        "replace",
-                        &destination,
-                        "via",
-                        &route.via.to_string(),
-                        "dev",
-                        &route.interface,
-                        "proto",
-                        ROUTE_PROTOCOL,
-                    ])
-                    .map_err(BackendError)?;
+                let argv = route_arguments(route);
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                self.system.run(&argv).map_err(BackendError)?;
                 Ok(undo)
             }
             Action::RemoveRoute(route) => {
                 let destination = format!("{}/32", route.destination);
                 let undo = Undo {
                     action: action.clone(),
-                    steps: vec![command(&[
-                        "ip",
-                        "route",
-                        "replace",
-                        &destination,
-                        "via",
-                        &route.via.to_string(),
-                        "dev",
-                        &route.interface,
-                        "proto",
-                        ROUTE_PROTOCOL,
-                    ])],
+                    steps: vec![route_arguments(route)],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -826,6 +828,26 @@ mod tests {
         }
         assert!(outcome.applied.len() >= 3);
         assert!(backend.system.files[JOURNAL_PATH].contains("net.ipv4.ip_forward=0"));
+    }
+
+    #[test]
+    fn a_neighbours_own_address_is_routed_on_the_link_it_belongs_to() {
+        let route = RouteEntry {
+            destination: Ipv4Addr::new(169, 254, 2, 2),
+            via: Ipv4Addr::new(169, 254, 2, 2),
+            interface: "cab1".into(),
+        };
+        let mut fake = Fake::spark("10000\n");
+        fake.owned_routes =
+            r#"[{"dst":"169.254.2.2","dev":"cab1","protocol":"99","scope":"link","flags":[]}]"#
+                .into();
+        let mut backend = LinuxBackend::new(fake, "example-host");
+        assert_eq!(backend.inventory().unwrap().routes, vec![route.clone()]);
+        backend.apply(&Action::AddRoute(route.clone())).unwrap();
+        let install = "ip route replace 169.254.2.2/32 dev cab1 scope link proto 99";
+        assert!(backend.system.events.iter().any(|e| e == install));
+        let undo = backend.apply(&Action::RemoveRoute(route)).unwrap();
+        assert_eq!(undo.steps[0].join(" "), install, "the undo restores it");
     }
 
     fn spread_route() -> SpreadRoute {

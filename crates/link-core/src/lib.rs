@@ -80,13 +80,23 @@ pub struct Interface {
     pub manager_owned: bool,
 }
 
-/// A host route linkd installs to reach a machine that is not directly cabled, through the
-/// neighbour on `interface` whose address is `via`.
+/// A host route linkd installs: to reach a machine through the neighbour on `interface` whose
+/// address is `via`, or, where `via` is the destination itself, to reach a neighbour's own address
+/// on the cable it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RouteEntry {
     pub destination: Ipv4Addr,
     pub via: Ipv4Addr,
     pub interface: String,
+}
+
+impl RouteEntry {
+    /// Whether the destination is on the link itself, with no gateway in between. Every direct link
+    /// uses the same link-local network, so without such a route the kernel picks one link for all
+    /// of that network's addresses, whichever cable the neighbour is on.
+    pub fn is_on_link(&self) -> bool {
+        self.destination == self.via
+    }
 }
 
 /// One next hop of a route: the neighbour's address on a link and the interface it is reached by.

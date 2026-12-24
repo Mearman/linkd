@@ -18,6 +18,14 @@ pub struct Config {
     pub peers: Vec<PeerConfig>,
     /// Milliseconds between daemon ticks.
     pub tick_ms: u64,
+    /// Where the daemon publishes its status for tools on the same host, such as the macOS
+    /// notifier; the platform's standard path when the configuration names none.
+    #[serde(default = "default_status_file")]
+    pub status_file: String,
+}
+
+fn default_status_file() -> String {
+    link_status::DEFAULT_PATH.to_owned()
 }
 
 fn hex32(text: &str) -> Result<[u8; 32], String> {
@@ -92,6 +100,15 @@ mod tests {
             SigningKey::from_bytes(&[1; 32]).verifying_key()
         );
         assert_eq!(config.peer_keys().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_status_file_is_the_platform_path_unless_the_config_names_one() {
+        let base = r#""machine":"A","signing_key_file":"/k","peers":[],"tick_ms":1"#;
+        let default = Config::parse(&format!("{{{base}}}")).unwrap();
+        assert_eq!(default.status_file, link_status::DEFAULT_PATH);
+        let named = Config::parse(&format!(r#"{{{base},"status_file":"/s.json"}}"#)).unwrap();
+        assert_eq!(named.status_file, "/s.json");
     }
 
     #[test]

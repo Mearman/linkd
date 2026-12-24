@@ -192,6 +192,38 @@ pub enum Diagnosis {
     },
 }
 
+/// The finding as one line for an operator, naming the step that fixes it.
+impl std::fmt::Display for Diagnosis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Diagnosis::NoPeer { interface } => write!(f, "{interface}: no peer on the cable"),
+            Diagnosis::UsbDegraded {
+                interface,
+                speed_mbps,
+            } => write!(
+                f,
+                "{interface}: trained at {speed_mbps} Mbit/s, so only the USB 2 pair is in use; turn the plug over"
+            ),
+            Diagnosis::RdmaPortNotActive {
+                device,
+                interface,
+                state,
+            } => write!(
+                f,
+                "{interface}: RDMA device {device} is {state}, not ACTIVE; check the cable and the peer's port"
+            ),
+            Diagnosis::RdmaAddressMissing { device, interface } => write!(
+                f,
+                "{interface}: RDMA device {device} has no RoCE v2 entry for the interface address"
+            ),
+            Diagnosis::AccessoryBlocked { device } => write!(
+                f,
+                "{device}: blocked; approve it in the accessory prompt or in Privacy and Security"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub actions: Vec<Action>,

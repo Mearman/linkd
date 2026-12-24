@@ -460,6 +460,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-status"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "link-windows"
 version = "0.1.0"
 dependencies = [
@@ -476,6 +484,7 @@ dependencies = [
  "link-host",
  "link-linux",
  "link-macos",
+ "link-status",
  "link-windows",
  "serde_json",
 ]
@@ -490,6 +499,7 @@ dependencies = [
  "link-linux",
  "link-macos",
  "link-proto",
+ "link-status",
  "link-windows",
  "serde",
  "serde_json",

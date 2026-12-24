@@ -1,0 +1,13 @@
+[package]
+name = "link-status"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The status snapshot linkd publishes for tools on the same host"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

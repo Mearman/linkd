@@ -24,7 +24,7 @@ The formula and the Scoop manifest are written by the release workflow, so they 
 
 ## Status
 
-The planner, routing for any topology, the signed peer protocol, the probe, the revert journal and the Linux and macOS backends are tested against fixtures and in-process simulations. Two real hosts exchanging frames, macOS accessory-blocked detection and the Windows backend have not been verified on real hardware, and the fixtures for them are synthetic. See `docs/`.
+The planner, routing for any topology, the signed peer protocol, the probe, the revert journal and the Linux and macOS backends are tested against fixtures and in-process simulations. Two real hosts exchanging frames, macOS accessory-blocked detection and its notification, and the Windows backend, have not been verified on real hardware, and the fixtures for them are synthetic. See `docs/`.
 
 ## Licence
 

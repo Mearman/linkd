@@ -12,7 +12,7 @@
 use link_status::{NeighbourStatus, Status};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -54,8 +54,61 @@ struct Lab {
     daemons: Vec<Daemon>,
 }
 
+impl Lab {
+    /// Starts a daemon in a namespace. The journal path is fixed in the Linux backend and the
+    /// namespaces share the file system, so each daemon gets its own tmpfs over it in a private
+    /// mount namespace, where `mounts` puts anything else the test wants it to see.
+    fn start(
+        &mut self,
+        machine: &'static str,
+        namespace: &str,
+        mounts: &str,
+        config: &Path,
+        status: PathBuf,
+        log: PathBuf,
+    ) {
+        let child = Command::new("ip")
+            .args(["netns", "exec", namespace, "unshare", "-m", "sh", "-c"])
+            .arg(format!(
+                r#"set -e; mount -t tmpfs tmpfs /var/lib/linkd; {mounts} exec "$0" "$@""#
+            ))
+            .arg(LINKD)
+            .arg(config)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", bus_address(&self.directory))
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        self.daemons.push(Daemon {
+            machine,
+            status,
+            log,
+            child,
+        });
+    }
+}
+
+/// The message bus of the network manager a test runs, if it runs one. The tools a daemon starts
+/// look for the manager there, so they never find the one of the host the test runs on.
+fn bus_address(directory: &Path) -> String {
+    format!("unix:path={}/bus", directory.display())
+}
+
 impl Drop for Lab {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            for file in fs::read_dir(&self.directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name.starts_with("log-") {
+                    let log = fs::read_to_string(file.path()).unwrap_or_default();
+                    eprintln!("{name}:\n{log}");
+                }
+            }
+        }
         for daemon in &mut self.daemons {
             let _ = daemon.child.kill();
             let _ = daemon.child.wait();
@@ -190,8 +243,6 @@ fn each_daemon_hears_its_peer_on_the_cabled_interfaces_and_no_other() {
         run(&["ip", "-n", b, "link", "set", &format!("{pair}b"), "up"]);
     }
 
-    // The journal path is fixed in the Linux backend and the namespaces share the file system, so
-    // each daemon gets its own tmpfs over it in a private mount namespace.
     run(&["mkdir", "-p", "/var/lib/linkd"]);
     let machines = [("A", SEED_A, a, "a"), ("B", SEED_B, b, "b")];
     let mut keys = Vec::new();
@@ -228,21 +279,7 @@ fn each_daemon_hears_its_peer_on_the_cabled_interfaces_and_no_other() {
         )
         .unwrap();
         let log = directory.join(format!("log-{tag}"));
-        let child = Command::new("ip")
-            .args(["netns", "exec", namespace, "unshare", "-m", "sh", "-c"])
-            .arg(r#"mount -t tmpfs tmpfs /var/lib/linkd && exec "$0" "$@""#)
-            .arg(LINKD)
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        lab.daemons.push(Daemon {
-            machine,
-            status,
-            log,
-            child,
-        });
+        lab.start(machine, namespace, "", &path, status, log);
     }
 
     // Both declared cables carry the peer, each attributed to its own interface, and the third
@@ -464,21 +501,7 @@ fn traffic_to_a_peer_and_through_it_is_spread_over_the_cables_that_measured_a_ga
         )
         .unwrap();
         let log = directory.join(format!("log-{tag}"));
-        let child = Command::new("ip")
-            .args(["netns", "exec", namespace, "unshare", "-m", "sh", "-c"])
-            .arg(r#"mount -t tmpfs tmpfs /var/lib/linkd && exec "$0" "$@""#)
-            .arg(LINKD)
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        lab.daemons.push(Daemon {
-            machine,
-            status,
-            log,
-            child,
-        });
+        lab.start(machine, namespace, "", &path, status, log);
     }
 
     // A holds one multipath route to each address of B and to C behind it: a next hop through each
@@ -580,6 +603,378 @@ fn traffic_to_a_peer_and_through_it_is_spread_over_the_cables_that_measured_a_ga
     });
 }
 
+/// A pair of machines on one cable, for the tests that put DHCP on it. A's end is what a plain
+/// Ethernet NIC looks like to linkd, which its configuration says nothing about; B's end is declared.
+struct Plain {
+    lab: Lab,
+    a: String,
+    b: String,
+}
+
+const NIC: &str = "nic0";
+const FAR: &str = "far0";
+/// Addresses the DHCP server hands out, in the network its own address is in.
+const DHCP_RANGE: &str = "192.0.2.10,192.0.2.50,1h";
+const DHCP_SERVER: &str = "192.0.2.1/24";
+
+impl Plain {
+    fn new(name: &str) -> Self {
+        assert_eq!(
+            run(&["id", "-u"]).trim(),
+            "0",
+            "this test configures network namespaces and needs root"
+        );
+        let id = std::process::id();
+        let directory = std::env::temp_dir().join(format!("linkd-netns-{name}-{id}"));
+        fs::create_dir_all(&directory).unwrap();
+        let (a, b) = (format!("linkd-{name}{id}-a"), format!("linkd-{name}{id}-b"));
+        let lab = Lab {
+            directory: directory.clone(),
+            namespaces: vec![a.clone(), b.clone()],
+            daemons: Vec::new(),
+        };
+        run(&["ip", "netns", "add", &a]);
+        run(&["ip", "netns", "add", &b]);
+        run(&[
+            "ip", "-n", &a, "link", "add", NIC, "type", "veth", "peer", "name", FAR, "netns", &b,
+        ]);
+        run(&["ip", "-n", &a, "link", "set", NIC, "up"]);
+        run(&["ip", "-n", &b, "link", "set", FAR, "up"]);
+        run(&["mkdir", "-p", "/var/lib/linkd"]);
+        for (tag, seed) in [("a", SEED_A), ("b", SEED_B)] {
+            fs::write(directory.join(format!("seed-{tag}")), seed).unwrap();
+        }
+        // What sysfs says about a NIC with hardware behind it, which a virtual pair has not.
+        let nic = directory.join("sys");
+        fs::create_dir_all(nic.join("device")).unwrap();
+        let index = run(&[
+            "ip",
+            "netns",
+            "exec",
+            &a,
+            "cat",
+            &format!("/sys/class/net/{NIC}/ifindex"),
+        ]);
+        for (file, contents) in [
+            ("ifindex", index.as_str()),
+            ("type", "1\n"),
+            ("uevent", "INTERFACE=nic0\n"),
+            ("speed", "1000\n"),
+            ("device/uevent", "DRIVER=example\n"),
+        ] {
+            fs::write(nic.join(file), contents).unwrap();
+        }
+        Self { lab, a, b }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.lab.directory.join(name)
+    }
+
+    /// Starts both daemons, A first, with `mounts` in A's mount namespace beside the NIC's sysfs.
+    fn start(&mut self, mounts: &str) {
+        let key = |tag: &str| {
+            let bare = self.path(&format!("bare-{tag}.json"));
+            let seed = self.path(&format!("seed-{tag}"));
+            fs::write(
+                &bare,
+                config("X", &seed, &self.path("unused"), &[], &[], ""),
+            )
+            .unwrap();
+            public_key(&bare)
+        };
+        let sides = [
+            ("A", "a", vec![], ("B", key("b"))),
+            ("B", "b", vec![FAR], ("A", key("a"))),
+        ];
+        for (machine, tag, interfaces, (peer, key)) in sides {
+            let status = self.path(&format!("status-{tag}.json"));
+            let path = self.path(&format!("config-{tag}.json"));
+            let seed = self.path(&format!("seed-{tag}"));
+            fs::write(
+                &path,
+                config(machine, &seed, &status, &interfaces, &[(peer, &key)], ""),
+            )
+            .unwrap();
+            let log = self.path(&format!("log-{tag}"));
+            let (namespace, mounts) = if machine == "A" {
+                let nic = format!(
+                    "mount --bind {} /sys/devices/virtual/net/{NIC}; {mounts}",
+                    self.path("sys").display()
+                );
+                (self.a.clone(), nic)
+            } else {
+                (self.b.clone(), String::new())
+            };
+            self.lab
+                .start(machine, &namespace, &mounts, &path, status, log);
+        }
+    }
+
+    /// Puts a DHCP server on B's end of the cable.
+    fn serve_dhcp(&self) -> Helper {
+        run(&["ip", "-n", &self.b, "addr", "add", DHCP_SERVER, "dev", FAR]);
+        let child = Command::new("ip")
+            .args(["netns", "exec", &self.b, "dnsmasq", "--keep-in-foreground"])
+            .args(["--conf-file=/dev/null", "--port=0", "--user=root"])
+            .args(["--bind-interfaces", &format!("--interface={FAR}")])
+            .args([&format!("--dhcp-range={DHCP_RANGE}"), "--pid-file"])
+            .arg(format!(
+                "--dhcp-leasefile={}",
+                self.path("leases").display()
+            ))
+            .stderr(fs::File::create(self.path("log-dhcp")).unwrap())
+            .spawn()
+            .unwrap();
+        Helper(child)
+    }
+
+    /// The IPv4 addresses on A's NIC.
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        let addrs: Vec<serde_json::Value> = serde_json::from_str(&run(&[
+            "ip", "-n", &self.a, "-j", "addr", "show", "dev", NIC,
+        ]))
+        .unwrap();
+        addrs[0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["family"] == "inet")
+            .map(|i| i["local"].as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// Whether the DHCP server gave out one of the addresses on A's NIC.
+    fn has_lease(&self) -> bool {
+        let leases = fs::read_to_string(self.path("leases")).unwrap_or_default();
+        self.addresses()
+            .iter()
+            .any(|a| leases.contains(&format!(" {a} ")))
+    }
+}
+
+#[test]
+#[ignore = "needs root, ip, unshare, dnsmasq and dhcpcd; creates network namespaces"]
+fn a_lease_that_arrives_during_a_transfer_does_not_interrupt_it() {
+    let mut plain = Plain::new("lease");
+    plain.start("");
+    plain.lab.daemons[0].expect_neighbours(&[(NIC, "B")]);
+    plain.lab.daemons[1].expect_neighbours(&[(FAR, "A")]);
+    let own = plain.addresses();
+    assert!(
+        matches!(own.as_slice(), [a] if a.is_link_local()),
+        "linkd's address alone: {own:?}"
+    );
+
+    // Every address the NIC loses from here on is recorded.
+    let changes = plain.path("addresses");
+    let _monitor = Helper(
+        Command::new("ip")
+            .args(["-n", &plain.a, "monitor", "address"])
+            .stdout(fs::File::create(&changes).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deleted = || fs::read_to_string(&changes).unwrap().contains("Deleted");
+
+    // One connection between the link-local addresses, open until this test ends it.
+    let _server = serve(&plain.b);
+    let stop = plain.path("stop");
+    let to = format!("{}:{PORT}", address_of(&plain.b, FAR));
+    let transfer = helper_command(&plain.a, &format!("stream {to} {}", stop.display()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = transmitted(&plain.a, NIC);
+    wait_for("the transfer to be running", &plain.lab, || {
+        transmitted(&plain.a, NIC) - start > FLOW_BYTES
+    });
+
+    // A real server and a real client on the same cable: the client puts the lease on the NIC.
+    let _dhcp = plain.serve_dhcp();
+    let _client = Helper(
+        Command::new("ip")
+            .args(["netns", "exec", &plain.a, "dhcpcd", "--nobackground"])
+            .args([
+                "--ipv4only",
+                "--noipv4ll",
+                "--noarp",
+                "--script",
+                "/bin/true",
+            ])
+            .args(["--config", "/dev/null", NIC])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(plain.path("log-client")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the lease", &plain.lab, || plain.has_lease());
+
+    // The connection goes on well past the lease, and the daemons through many more rounds.
+    let leased = transmitted(&plain.a, NIC);
+    std::thread::sleep(Duration::from_millis(10 * TICK_MS));
+    wait_for("the transfer to go on after the lease", &plain.lab, || {
+        transmitted(&plain.a, NIC) - leased > FLOW_BYTES
+    });
+    plain.lab.daemons[0].expect_neighbours(&[(NIC, "B")]);
+    assert!(plain.addresses().contains(&own[0]));
+    assert!(plain.has_lease());
+    fs::write(&stop, "").unwrap();
+    let output = transfer.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "the transfer: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !deleted(),
+        "an address was taken away: {}",
+        fs::read_to_string(&changes).unwrap()
+    );
+
+    // The record would have shown it.
+    let cidr = format!("{}/16", own[0]);
+    run(&["ip", "-n", &plain.a, "addr", "del", &cidr, "dev", NIC]);
+    wait_for("the monitor to see a deletion", &plain.lab, deleted);
+}
+
+#[test]
+#[ignore = "needs root, ip, unshare, dnsmasq and NetworkManager; creates network namespaces"]
+fn a_nic_moved_from_a_peer_to_a_lan_gets_a_lease_from_the_network_manager() {
+    let mut plain = Plain::new("move");
+    let conf = plain.path("conf.d");
+    let profiles = plain.path("profiles");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&profiles).unwrap();
+    // Some distributions ship a file of this name that has the manager leave every wired NIC alone; an
+    // empty one here takes its place.
+    fs::write(conf.join("10-globally-managed-devices.conf"), "").unwrap();
+    // The manager and linkd share a configuration directory that is not the host's.
+    let shared = format!(
+        "mount --bind {} /etc/NetworkManager/conf.d;",
+        conf.display()
+    );
+    // An ordinary DHCP profile. It gives up sooner than by default so that the test does not wait.
+    let profile = profiles.join("nic0.nmconnection");
+    fs::write(
+        &profile,
+        format!(
+            "[connection]\nid=nic0\nuuid=00000000-0000-4000-8000-000000000001\ntype=ethernet\n\
+             interface-name={NIC}\nautoconnect-retries=1\n\
+             [ipv4]\nmethod=auto\ndhcp-timeout=3\n[ipv6]\nmethod=auto\nra-timeout=3\n"
+        ),
+    )
+    .unwrap();
+    run(&["chmod", "600", &profile.to_string_lossy()]);
+    let settings = plain.path("NetworkManager.conf");
+    fs::write(
+        &settings,
+        format!(
+            "[main]\nplugins=keyfile\nauth-polkit=false\ndns=none\nsystemd-resolved=false\n\
+             [device-nic]\nmatch-device=interface-name:{NIC}\nmanaged=1\n"
+        ),
+    )
+    .unwrap();
+    let bus = plain.path("bus.conf");
+    fs::write(
+        &bus,
+        format!(
+            r#"<busconfig><listen>{}</listen><auth>EXTERNAL</auth><policy context="default"><allow user="*"/><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>"#,
+            bus_address(&plain.lab.directory)
+        ),
+    )
+    .unwrap();
+    let _bus = Helper(
+        Command::new("dbus-daemon")
+            .args(["--nofork", "--nopidfile", "--config-file"])
+            .arg(&bus)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the message bus", &plain.lab, || plain.path("bus").exists());
+    // sysfs is read-only there, which tells the manager that no udev describes the interfaces.
+    let manager_log = plain.path("log-manager");
+    let _manager = Helper(
+        Command::new("ip")
+            .args(["netns", "exec", &plain.a, "unshare", "-m", "sh", "-c"])
+            .arg(format!(
+                "set -e; {shared} mount --bind {} /etc/NetworkManager/system-connections; \
+                 mkdir -p /run/NetworkManager /var/lib/NetworkManager; \
+                 mount -t tmpfs tmpfs /run/NetworkManager; \
+                 mount -t tmpfs tmpfs /var/lib/NetworkManager; mount -o remount,ro /sys; \
+                 exec NetworkManager --debug --log-level=INFO --config {}",
+                profiles.display(),
+                settings.display()
+            ))
+            .env("DBUS_SYSTEM_BUS_ADDRESS", bus_address(&plain.lab.directory))
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&manager_log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let bus = bus_address(&plain.lab.directory);
+    let state = || {
+        let output = Command::new("nmcli")
+            .args(["-t", "-f", "DEVICE,STATE", "device"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("nic0:").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let expect_state = |wanted: &str| {
+        let start = Instant::now();
+        while state() != wanted {
+            assert!(
+                start.elapsed() < DEADLINE,
+                "the manager reports nic0 as {:?}, not {wanted}; its log:\n{}",
+                state(),
+                fs::read_to_string(&manager_log).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    expect_state("connecting (getting IP configuration)");
+
+    // The cable leads to a peer. The manager finds no DHCP there and gives up, and linkd takes over.
+    let drop_in = conf.join("90-linkd-nic0.conf");
+    plain.start(&shared);
+    plain.lab.daemons[0].expect_neighbours(&[(NIC, "B")]);
+    expect_state("unmanaged");
+    assert!(drop_in.exists());
+    assert!(plain.addresses().iter().all(Ipv4Addr::is_link_local));
+
+    // The same NIC is cabled to a LAN: no linkd at the far end, and a DHCP server.
+    let mut peer = plain.lab.daemons.pop().unwrap();
+    peer.child.kill().unwrap();
+    peer.child.wait().unwrap();
+    run(&["ip", "-n", &plain.b, "link", "set", FAR, "down"]);
+    plain.lab.daemons[0].expect_neighbours(&[]);
+    run(&["ip", "-n", &plain.b, "addr", "flush", "dev", FAR]);
+    let _dhcp = plain.serve_dhcp();
+    run(&["ip", "-n", &plain.b, "link", "set", FAR, "up"]);
+    expect_state("connected");
+    assert!(!drop_in.exists());
+    assert!(plain.has_lease());
+    assert!(
+        plain.addresses().iter().all(|a| !a.is_link_local()),
+        "linkd's address is gone: {:?}",
+        plain.addresses()
+    );
+
+    // And it stays the manager's: linkd does not take a NIC that is in use.
+    std::thread::sleep(Duration::from_millis(2 * HANDOVER_MS));
+    assert_eq!(state(), "connected");
+    assert!(!drop_in.exists());
+}
+
+/// How long a daemon leaves a NIC to the network manager once it has given it back.
+const HANDOVER_MS: u64 = linkd::handover::HANDOVER_TICKS as u64 * TICK_MS;
+
 /// How many connections a traffic check opens at once, and what each carries. The kernel picks a
 /// next hop per connection by a hash of its ports, so all of them on one of two cables has a
 /// chance of one in 2^(FLOWS - 1).
@@ -589,7 +984,8 @@ const PORT: u16 = 41700;
 
 /// What this test binary does when a test starts it again inside a namespace: `serve` answers
 /// each connection with the number of bytes it received, and `send <address>` opens [`FLOWS`]
-/// connections there and checks each answer.
+/// connections there and checks each answer. `stream <address> <file>` sends over one connection
+/// until the file exists, and checks the answer.
 const ROLE: &str = "LINKD_NETNS_ROLE";
 
 /// A process that is stopped when the test is done with it.
@@ -654,8 +1050,8 @@ fn helper() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
-    match role.split_once(' ') {
-        None => {
+    match role.split(' ').collect::<Vec<_>>().as_slice() {
+        ["serve"] => {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap();
             for connection in listener.incoming() {
                 std::thread::spawn(move || {
@@ -665,10 +1061,26 @@ fn helper() {
                 });
             }
         }
-        Some((_, to)) => {
+        ["stream", to, stop] => {
+            let mut connection = TcpStream::connect(to).unwrap();
+            connection.set_write_timeout(Some(DEADLINE)).unwrap();
+            connection.set_read_timeout(Some(DEADLINE)).unwrap();
+            let chunk = [0; 16 * 1024];
+            let mut sent = 0u64;
+            while !Path::new(stop).exists() {
+                connection.write_all(&chunk).unwrap();
+                sent += chunk.len() as u64;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            connection.shutdown(Shutdown::Write).unwrap();
+            let mut answer = [0; 8];
+            connection.read_exact(&mut answer).unwrap();
+            assert_eq!(u64::from_be_bytes(answer), sent);
+        }
+        ["send", to] => {
             let flows: Vec<_> = (0..FLOWS)
                 .map(|_| {
-                    let to = to.to_owned();
+                    let to = (*to).to_owned();
                     std::thread::spawn(move || {
                         let mut connection = TcpStream::connect(to).unwrap();
                         let size = usize::try_from(FLOW_BYTES).unwrap();
@@ -684,5 +1096,6 @@ fn helper() {
                 flow.join().unwrap();
             }
         }
+        other => panic!("no such role: {other:?}"),
     }
 }

@@ -102,6 +102,13 @@ impl<S: System> LinuxBackend<S> {
             && self.system.read(&format!("{net}/device/uevent")).is_some()
     }
 
+    /// Whether the interface is a wireless NIC, which the kernel marks `DEVTYPE=wlan`.
+    fn is_wifi(&self, interface: &str) -> bool {
+        self.system
+            .read(&format!("/sys/class/net/{interface}/uevent"))
+            .is_some_and(|u| u.lines().any(|l| l == "DEVTYPE=wlan"))
+    }
+
     fn speed_mbps(&self, interface: &str) -> Option<u32> {
         self.system
             .read(&format!("/sys/class/net/{interface}/speed"))?
@@ -266,10 +273,17 @@ impl<S: System> Backend for LinuxBackend<S> {
                     && (link_local || unclaimed)
                     && !in_use(&entry.ifname)
                     && self.is_wired_ethernet(&entry.ifname);
+                // A physical wired or wireless interface with a routable address is a LAN or Wi-Fi
+                // segment, offered only as a fallback behind every cable. A bridge, a veth, a VPN
+                // or any other virtual interface carries a DEVTYPE or no device and is not one.
+                let lan = carrier
+                    && address.is_some_and(|(a, _)| !a.is_link_local())
+                    && (self.is_wired_ethernet(&entry.ifname) || self.is_wifi(&entry.ifname));
                 Interface {
                     medium: self
                         .medium(&entry.ifname)
-                        .or(free.then_some(Medium::DirectEthernet)),
+                        .or(free.then_some(Medium::DirectEthernet))
+                        .or(lan.then_some(Medium::Lan)),
                     carrier,
                     address,
                     default_route,
@@ -835,8 +849,63 @@ mod tests {
         );
     }
 
+    const LAN_LEASE: &str = r#"{"family":"inet","local":"192.0.2.5","prefixlen":24}"#;
+
     #[test]
-    fn a_wired_nic_that_is_in_use_or_addressed_or_not_ethernet_is_left_alone() {
+    fn a_physical_nic_with_a_lease_is_a_lan_and_a_wifi_one_too() {
+        assert_eq!(
+            medium_of(plain_nic(LAN_LEASE, "connected", "")),
+            Some(Medium::Lan)
+        );
+        let mut wifi = plain_nic(LAN_LEASE, "connected", "DEVTYPE=wlan\n");
+        wifi.files
+            .insert("/sys/class/net/enp3s0/type".into(), "1\n".into());
+        assert_eq!(medium_of(wifi), Some(Medium::Lan));
+    }
+
+    #[test]
+    fn a_virtual_interface_with_a_lease_is_never_a_lan() {
+        for devtype in ["DEVTYPE=bridge\n", "DEVTYPE=veth\n", "DEVTYPE=vlan\n"] {
+            assert_eq!(
+                medium_of(plain_nic(LAN_LEASE, "connected", devtype)),
+                None,
+                "{devtype}"
+            );
+        }
+        let mut no_device = plain_nic(LAN_LEASE, "connected", "");
+        no_device
+            .files
+            .remove("/sys/class/net/enp3s0/device/uevent");
+        assert_eq!(medium_of(no_device), None, "no hardware behind it");
+    }
+
+    #[test]
+    fn a_nic_with_a_lease_and_no_carrier_is_not_a_lan() {
+        let mut fake = plain_nic(LAN_LEASE, "connected", "");
+        fake.ip_addr = fake.ip_addr.replace("\"UP\"", "\"DOWN\"");
+        assert_eq!(medium_of(fake), None);
+    }
+
+    #[test]
+    fn a_nic_holding_linkds_address_and_a_lease_stays_a_direct_link_not_a_lan() {
+        let both =
+            format!(r#"{{"family":"inet","local":"169.254.7.9","prefixlen":16}},{LAN_LEASE}"#);
+        assert_eq!(
+            medium_of(plain_nic(&both, "unmanaged", "")),
+            Some(Medium::DirectEthernet)
+        );
+    }
+
+    #[test]
+    fn a_lan_interface_gets_no_actions_and_no_findings() {
+        let mut backend = LinuxBackend::new(plain_nic(LAN_LEASE, "connected", ""), "host");
+        let inventory = backend.inventory().unwrap();
+        let plan = link_core::plan(&inventory);
+        assert!(plan.actions.is_empty() && plan.diagnoses.is_empty());
+    }
+
+    #[test]
+    fn a_wired_nic_that_the_network_manager_uses_or_that_is_not_ethernet_is_left_alone() {
         assert_eq!(
             medium_of(plain_nic("", "connected", "")),
             None,
@@ -847,18 +916,9 @@ mod tests {
             None
         );
         assert_eq!(
-            medium_of(plain_nic(
-                r#"{"family":"inet","local":"192.168.1.5","prefixlen":24}"#,
-                "unmanaged",
-                ""
-            )),
-            None,
-            "it has an address"
-        );
-        assert_eq!(
             medium_of(plain_nic("", "disconnected", "DEVTYPE=wlan\n")),
             None,
-            "wireless"
+            "wireless with no address is not a segment yet"
         );
         assert_eq!(
             medium_of(plain_nic("", "disconnected", "DEVTYPE=bridge\n")),
@@ -996,7 +1056,13 @@ mod tests {
             ),
         ] {
             let inventory = inventory_of(plain_nic(address, nm_state, ""));
-            assert_eq!(inventory.interfaces[0].medium, None, "{why}");
+            // A lease makes the NIC a LAN, which linkd only offers as a fallback; it is never a
+            // direct link, so nothing is addressed or marked unmanaged.
+            assert_ne!(
+                inventory.interfaces[0].medium,
+                Some(Medium::DirectEthernet),
+                "{why}"
+            );
             assert!(link_core::plan(&inventory).actions.is_empty(), "{why}");
         }
     }

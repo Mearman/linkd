@@ -121,11 +121,16 @@ fn owned_routes(netstat: &str) -> Vec<RouteEntry> {
             let via: Ipv4Addr = cols.next()?.parse().ok()?;
             let flags = cols.next()?;
             let interface = cols.next()?;
-            (via.is_link_local() && flags.contains('H')).then(|| RouteEntry {
-                destination,
-                via,
-                interface: interface.to_owned(),
-            })
+            // linkd's host routes lead to a peer's link-local cable address, or go through a
+            // neighbour's link-local address; a route over a LAN has a routable gateway and still a
+            // link-local destination.
+            ((via.is_link_local() || destination.is_link_local()) && flags.contains('H')).then(
+                || RouteEntry {
+                    destination,
+                    via,
+                    interface: interface.to_owned(),
+                },
+            )
         })
         .collect()
 }
@@ -162,6 +167,11 @@ fn hardware_ports(text: &str) -> Vec<(String, String)> {
             Some((port.to_owned(), device.to_owned()))
         })
         .collect()
+}
+
+/// Whether a hardware port is the Mac's Wi-Fi interface.
+fn is_wifi_port(port: &str) -> bool {
+    port.to_lowercase().contains("wi-fi")
 }
 
 /// Whether a hardware port names a wired Ethernet adapter: Ethernet or LAN in its name, and not
@@ -237,9 +247,10 @@ impl<S: System> Backend for MacBackend<S> {
                     .find_map(|l| l.strip_prefix("Device: "))
                     .map(str::to_owned)
             });
+        // Wired adapters can be a direct link or a LAN; a Wi-Fi interface can only be a LAN.
         let candidates: Vec<(String, String)> = hardware_ports(&ports)
             .into_iter()
-            .filter(|(port, _)| is_wired_ethernet_port(port))
+            .filter(|(port, _)| is_wired_ethernet_port(port) || is_wifi_port(port))
             .collect();
         // A Mac network function that the USB bus lists but that has produced no hardware port is
         // attached yet unusable, which is what an accessory waiting for approval looks like. That
@@ -284,22 +295,28 @@ impl<S: System> Backend for MacBackend<S> {
                 name: bridge,
             });
         }
-        for (_, device) in candidates {
+        for (port, device) in candidates {
             let ifconfig = self.run(&["ifconfig", &device])?;
             let carrier = ifconfig.lines().any(|l| l.trim() == "status: active");
-            // Direct-link candidates hold no address, or the link-local one DHCP self-assigns when
-            // no server answers; an adapter with a lease is on a LAN.
             let address = ifconfig_address(&ifconfig);
-            if carrier
-                && address.is_none_or(|a| a.is_link_local())
-                && default_interface.as_deref() != Some(device.as_str())
-            {
+            let default_route = default_interface.as_deref() == Some(device.as_str());
+            // Direct-link candidates hold no address, or the link-local one DHCP self-assigns when
+            // no server answers; an adapter with a lease is on a LAN, which is offered only as a
+            // fallback behind every cable.
+            let medium = if !carrier {
+                None
+            } else if address.is_none_or(|a| a.is_link_local()) {
+                (!default_route && !is_wifi_port(&port)).then_some(Medium::DirectEthernet)
+            } else {
+                Some(Medium::Lan)
+            };
+            if let Some(medium) = medium {
                 interfaces.push(Interface {
                     carrier,
                     address: address.map(|a| (a, AddressSource::Automatic)),
-                    default_route: false,
+                    default_route,
                     speed_mbps: None,
-                    medium: Some(Medium::DirectEthernet),
+                    medium: Some(medium),
                     manager_owned: false,
                     name: device,
                 });
@@ -854,16 +871,73 @@ mod tests {
     }
 
     #[test]
-    fn an_addressed_or_uncabled_adapter_and_the_machines_own_uplink_are_left_alone() {
-        for text in [ACTIVE_WITH_ADDRESS, INACTIVE] {
-            let inv = with_usb_lan(text).inventory().unwrap();
-            assert!(inv.interfaces.iter().all(|i| i.name != "en9"), "{text}");
-        }
+    fn an_uncabled_adapter_and_the_machines_own_uplink_are_not_direct_links() {
+        let inv = with_usb_lan(INACTIVE).inventory().unwrap();
+        assert!(inv.interfaces.iter().all(|i| i.name != "en9"));
+        let inv = with_usb_lan(ACTIVE_WITH_ADDRESS).inventory().unwrap();
+        let en9 = inv.interfaces.iter().find(|i| i.name == "en9").unwrap();
+        assert_eq!(
+            en9.medium,
+            Some(Medium::Lan),
+            "an adapter with a lease is a LAN, never a link linkd addresses"
+        );
+        assert!(plan(&inv).actions.is_empty());
         let inv = with_usb_lan(ACTIVE_NO_ADDRESS).inventory().unwrap();
         assert!(
             inv.interfaces.iter().all(|i| i.name != "en8"),
             "en8 carries the default route"
         );
+    }
+
+    struct WithWifi(Fake, &'static str);
+
+    impl System for WithWifi {
+        fn read(&self, p: &str) -> Option<String> {
+            self.0.read(p)
+        }
+        fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+            self.0.write(p, c)
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            match argv {
+                ["networksetup", "-listallhardwareports"] => Ok(format!(
+                    "{PORTS}\n\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: 00:11:22:33:44:66\n"
+                )),
+                ["ifconfig", "en0"] => Ok(self.1.to_owned()),
+                _ => self.0.run(argv),
+            }
+        }
+    }
+
+    #[test]
+    fn wifi_with_a_lease_is_a_lan_and_wifi_without_one_is_nothing() {
+        let lease = "en0: flags=8863<UP> mtu 1500\n\tinet 192.0.2.7 netmask 0xffffff00 broadcast 192.0.2.255\n\tstatus: active\n";
+        let inv = MacBackend::new(WithWifi(Fake::manual(), lease))
+            .inventory()
+            .unwrap();
+        let wifi = inv.interfaces.iter().find(|i| i.name == "en0").unwrap();
+        assert_eq!(wifi.medium, Some(Medium::Lan));
+        let bare = "en0: flags=8863<UP> mtu 1500\n\tstatus: active\n";
+        let inv = MacBackend::new(WithWifi(Fake::manual(), bare))
+            .inventory()
+            .unwrap();
+        assert!(
+            inv.interfaces.iter().all(|i| i.name != "en0"),
+            "Wi-Fi is never a cable, so with no address it is not offered"
+        );
+    }
+
+    #[test]
+    fn a_route_over_a_lan_gateway_to_a_link_local_peer_address_is_recognised_as_linkds() {
+        let netstat = "Internet:\nDestination Gateway Flags Netif Expire\n169.254.9.3 192.0.2.8 UGHS en0\n198.51.100.9 192.0.2.8 UGHS en0\n";
+        let owned = owned_routes(netstat);
+        assert_eq!(
+            owned.len(),
+            1,
+            "a host route of the user's own is left alone"
+        );
+        assert_eq!(owned[0].destination, Ipv4Addr::new(169, 254, 9, 3));
+        assert_eq!(owned[0].via, Ipv4Addr::new(192, 0, 2, 8));
     }
 
     #[test]

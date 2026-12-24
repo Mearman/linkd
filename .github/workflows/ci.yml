@@ -23,3 +23,13 @@ jobs:
       - run: cargo run -q --locked -p xtask -- check-pure-rust
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # Two real daemons in network namespaces joined by virtual Ethernet pairs: the kernel's multicast
+  # delivery and each frame's source scope id under the real transport. Kernel-level evidence on
+  # Linux only; a physical cable and the other operating systems stay hardware checks.
+  netns:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p linkd --test netns --locked --no-run
+      - run: sudo -E env "PATH=$PATH" cargo test -p linkd --test netns --locked -- --ignored --nocapture

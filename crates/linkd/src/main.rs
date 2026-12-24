@@ -8,6 +8,7 @@ use link_host::Host;
 use linkd::Node;
 use linkd::config::Config;
 use linkd::daemon::{CarrierProber, Daemon};
+use linkd::declared::Declared;
 use linkd::runtime::{Clock, Runtime};
 #[cfg(target_os = "linux")]
 use linkd::udp::linux_index;
@@ -95,6 +96,7 @@ fn start() -> Result<(), String> {
     #[cfg(windows)]
     let backend = link_windows::WindowsBackend::new(Host);
 
+    let backend = Declared::new(backend, config.links.clone());
     let transport = UdpTransport::open(HostIndex(Host)).map_err(|e| format!("transport: {e}"))?;
     let daemon = Daemon::new(node, backend, CarrierProber::default());
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);

@@ -299,6 +299,17 @@ fn address_of(namespace: &str, interface: &str) -> String {
         .to_owned()
 }
 
+/// Whether a ping from the namespace to an address is answered.
+fn reaches(namespace: &str, address: &str) -> bool {
+    Command::new("ip")
+        .args(["netns", "exec", namespace, "ping", "-c", "1", "-W", "1"])
+        .arg(address)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
 fn wait_for(what: &str, lab: &Lab, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while start.elapsed() < DEADLINE {
@@ -467,6 +478,15 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         "1",
         "flows are hashed on their ports, or every flow to C would take one next hop"
     );
+
+    // The relay has a cable to each of its neighbours and the same link-local network on all of
+    // them, so it reaches C only if its route to C's address names C's own cable.
+    wait_for("B to reach C over their cable", &lab, || {
+        reaches(b, &address_of(c, "cab2r"))
+    });
+    wait_for("A to reach C through B", &lab, || {
+        reaches(a, &address_of(c, "cab2r"))
+    });
 
     // Later rounds find it already in place, so it is not replaced or duplicated.
     std::thread::sleep(Duration::from_secs(2));

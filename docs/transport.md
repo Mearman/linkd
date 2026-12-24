@@ -26,11 +26,23 @@ The macOS kernel holds one route per destination and refuses a second, and the W
 
 Only the up cables of the lowest cost take part: a LAN or Wi-Fi segment to the same peer never does, and a slower cable carries traffic only when the faster ones are down. With fewer than two such cables the destinations go back to ordinary routes. The replies are spread only if the peer spreads too, from a measurement of its own; a peer that filters by reverse path strictly (`net.ipv4.conf.*.rp_filter` set to 1) must, since it otherwise drops what arrives on the cable it would not answer on.
 
+## A plain NIC and NetworkManager
+
+On Linux a wired NIC with a cable in it and nothing on it is taken for a direct link. NetworkManager flushes addresses it did not configure, so linkd first tells it to leave the NIC alone, with a drop-in named after the interface (`/etc/NetworkManager/conf.d/90-linkd-<interface>.conf`). The same NIC may later be cabled to a LAN, where only NetworkManager would ask for a lease. linkd therefore gives a NIC back when no peer has been heard on it for `HANDOVER_TICKS` (`linkd::handover`) since its cable was plugged in or the daemon started: it removes its address and the drop-in and lets NetworkManager see the carrier come back, since NetworkManager otherwise does not retry a profile that failed while the cable led to a peer.
+
+That happens once for each time a cable is plugged in. If NetworkManager gives up on the NIC as well, linkd takes it again and keeps it until the cable is unplugged, so a peer whose linkd starts late is still found. A NIC a peer was heard on is kept while its cable is in, even if the peer goes quiet. An interface that is a cable by its driver (USB NCM, Thunderbolt, ConnectX) or that `links` in the configuration names is never given back.
+
+Two things can keep a NIC on a LAN from going back. If another machine's NIC that its own linkd holds is on the same LAN, the two hear each other as they would over a cable, and both stay links until linkd is stopped and `linkctl revert` run on them. And within `NEGOTIATION_TICKS` of a NIC changing hands, before a peer is heard on it, a loss of carrier is put down to the link negotiating again, so a cable exchanged in that time is taken for the same one.
+
+A lease that something other than NetworkManager puts on a cable in use sits beside linkd's address, and the link stays up.
+
 ## What is tested
 
 The index parsers, including the real `ifconfig` format, and the attribution rules, on loopback without leaving the host. The runtime loop above it is tested with an in-memory cable.
 
 `crates/linkd/tests/netns.rs` runs two real `linkd` processes in Linux network namespaces joined by two virtual Ethernet pairs the daemons are configured to treat as direct links (`links` in the configuration), with a third pair they are not told about. It asserts, from each daemon's published status file, that each lists the other on exactly the two declared interfaces and never on the third, and that unplugging one pair leaves exactly the other. The CI job `netns` runs it as root. That is the kernel's multicast delivery and source scope ids under the real transport, on Linux, over virtual links. A second test runs three daemons, two cables between the first pair and one between the second pair, with a measurement saying the pair gains from both cables: it asserts the first daemon's kernel holds one multipath route to each address of the second and third machines with a next hop per cable, that a LAN heard between the same pair is a next hop of none, that the hash policy was set, that the relay and the end machine behind it reach each other, that real connections to one address of the peer leave over both cables with every byte received, that later rounds leave the routes alone, and that unplugging one cable turns them into ordinary routes that still carry traffic.
+
+Two more tests there leave the NIC's kind for linkd to find out, with the sysfs files of a physical NIC in place of those of the virtual pair. In one, a real DHCP server and client (dnsmasq and dhcpcd) put a lease on a cable while a connection between the two link-local addresses is sending: no address is deleted, the peer stays a neighbour, and every byte arrives. In the other, a real NetworkManager fails to get a lease on a cable to a peer, linkd takes the NIC over, the peer is exchanged for a DHCP server, and NetworkManager ends up connected with a lease and no trace of linkd on the NIC.
 
 ## What is not shown
 

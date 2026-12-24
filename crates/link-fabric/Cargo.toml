@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 link-core = { path = "../link-core" }
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "991e7a7718469fc8a93675db30f26b3efca67248" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "991e7a7718469fc8a93675db30f26b3efca67248" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 

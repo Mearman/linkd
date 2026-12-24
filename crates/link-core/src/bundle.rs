@@ -1,7 +1,7 @@
 //! Deciding whether to spread traffic over parallel links between one pair of machines.
 //!
 //! Two interfaces between the same pair do not always carry more together than one alone (two NCM
-//! interfaces a Mac gives a Spark carried no more together than one), so nothing is spread until
+//! interfaces a Mac gives a DGX Spark carried no more together than one), so nothing is spread until
 //! a measurement shows it helps. A [`Measurement`] holds what each member of a bundle carried
 //! alone and what they carried at once, and [`decide`] turns it into a [`Decision`]. With no
 //! measurement the decision is [`Decision::Single`].
@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn two_members_that_carry_no_more_together_than_one_are_not() {
-        // The Mac and Spark pair: two NCM interfaces carried no more together than one.
+        // The Mac and DGX Spark pair: two NCM interfaces carried no more together than one.
         assert_eq!(decide(&m(&[10_000, 10_000], 10_000)), Decision::Single);
         assert_eq!(decide(&m(&[10_000, 10_000], 11_000)), Decision::Single);
     }

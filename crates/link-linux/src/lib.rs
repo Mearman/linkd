@@ -632,6 +632,11 @@ impl<S: System> Backend for LinuxBackend<S> {
                 self.system
                     .run(&["nmcli", "general", "reload", "conf"])
                     .map_err(BackendError)?;
+                // NetworkManager sets an interface down when it lets go of it, and has done so by the
+                // time the reload returns.
+                self.system
+                    .run(&["ip", "link", "set", "dev", interface, "up"])
+                    .map_err(BackendError)?;
                 Ok(undo)
             }
         }
@@ -1306,6 +1311,11 @@ mod tests {
             .position(|e| e.starts_with("ip addr add"))
             .unwrap();
         assert!(unmanage < address, "{events:?}");
+        assert_eq!(
+            events[unmanage + 1..unmanage + 3],
+            ["nmcli general reload conf", "ip link set dev enp3s0 up"],
+            "the network manager sets the NIC down when it lets go of it"
+        );
     }
 
     #[test]

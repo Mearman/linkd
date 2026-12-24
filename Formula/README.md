@@ -1,1 +1,1 @@
-# Written by the release job from packaging/formula.sh; do not edit by hand.
+# Written by the release job from `xtask formula`; do not edit by hand.

@@ -7,8 +7,9 @@
 //! measurement the decision is [`Decision::Single`].
 
 /// The smallest gain that makes spreading worth its cost, as a percentage of the best single
-/// member: spreading changes routing on both machines and splits one flow's packets across
-/// links only per flow, so a marginal gain is not worth it.
+/// member. The value is a choice, not derived from a measurement or a standard: spreading changes
+/// the host's routing and never gives one flow more than one member, so a small gain buys little,
+/// and two equal members can gain at most 100 percent.
 pub const MIN_GAIN_PERCENT: u64 = 25;
 
 /// Throughput measured over the members of one bundle, in Mbit/s.

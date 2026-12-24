@@ -8,6 +8,12 @@
 /// proportionally more.
 pub const REFERENCE_MBPS: u32 = 10_000;
 
+/// The cost added to a link over a shared LAN or Wi-Fi segment, which must exceed every cabled
+/// path. [`cost_for`] gives at most [`REFERENCE_MBPS`] per hop, so a cabled path stays below this
+/// until it crosses roughly a hundred of the slowest hops; a LAN link is therefore used only for
+/// a pair no cable reaches, and a cabled adjacency is never replaced by one.
+pub const LAN_COST: u32 = 1_000_000;
+
 /// Consecutive failed probes before an up link is declared down.
 pub const FAILURES_TO_DOWN: u32 = 3;
 

@@ -98,18 +98,30 @@ fn blocked_ports(registry: &str) -> Vec<String> {
         .collect()
 }
 
-/// Host routes linkd owns on macOS, read from `netstat -rn -f inet`: a route to a single IPv4
-/// address through a link-local gateway. macOS routes carry no owner tag, and linkd only ever
-/// installs routes of this shape, so this shape is what marks a route as its own.
+/// Host routes linkd owns on macOS, read from `netstat -rn -f inet`. A route to an address on the
+/// link carries the first protocol flag (`1`), which only linkd's installation sets. A route
+/// through a gateway is recognised by its shape, a single IPv4 address with a link-local address at
+/// either end.
 fn owned_routes(netstat: &str) -> Vec<RouteEntry> {
     netstat
         .lines()
         .filter_map(|line| {
             let mut cols = line.split_whitespace();
-            let destination: Ipv4Addr = cols.next()?.trim_end_matches("/32").parse().ok()?;
-            let via: Ipv4Addr = cols.next()?.parse().ok()?;
+            let network = cols.next()?;
+            let destination: Ipv4Addr = network.trim_end_matches("/32").parse().ok()?;
+            let gateway = cols.next()?;
             let flags = cols.next()?;
             let interface = cols.next()?;
+            // The kernel holds the entry for the neighbour's hardware address as a further host
+            // route beside linkd's, with no prefix length; it comes and goes with the traffic.
+            if network.ends_with("/32") && gateway.starts_with("link#") && flags.contains('1') {
+                return Some(RouteEntry {
+                    destination,
+                    via: destination,
+                    interface: interface.to_owned(),
+                });
+            }
+            let via: Ipv4Addr = gateway.parse().ok()?;
             // linkd's host routes lead to a peer's link-local cable address, or go through a
             // neighbour's link-local address; a route over a LAN has a routable gateway and still a
             // link-local destination.
@@ -122,6 +134,39 @@ fn owned_routes(netstat: &str) -> Vec<RouteEntry> {
             )
         })
         .collect()
+}
+
+/// The `route` arguments that install a route, always naming its interface: macOS otherwise picks
+/// one interface for every link-local address, whichever cable the neighbour is on.
+///
+/// A neighbour's own address gets a cloning route on its cable. macOS asks for a link-local
+/// address on every link and keeps whichever answer arrives, and a neighbour may answer for all of
+/// its addresses on each of its cables, so without that route the address moves between them.
+fn add_arguments(route: &RouteEntry) -> Vec<String> {
+    let destination = route.destination.to_string();
+    let network = format!("{destination}/32");
+    let via = route.via.to_string();
+    let words: &[&str] = if route.is_on_link() {
+        &["-net", &network, "-interface", &route.interface, "-cloning"]
+    } else {
+        &["-host", &destination, &via, "-ifp", &route.interface]
+    };
+    [&["route", "-n", "add"], words, &["-proto1"]]
+        .concat()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `route` arguments that remove a route.
+fn delete_arguments(route: &RouteEntry) -> Vec<String> {
+    let network = format!("{}/32", route.destination);
+    let destination = route.destination.to_string();
+    if route.is_on_link() {
+        command(&["route", "-n", "delete", "-net", &network])
+    } else {
+        command(&["route", "-n", "delete", "-host", &destination])
+    }
 }
 
 /// The speed in Mbit/s of the fastest connected Thunderbolt receptacle, from `"40 Gb/s"` text.
@@ -192,6 +237,22 @@ impl<S: System> MacBackend<S> {
 
     fn run(&mut self, argv: &[&str]) -> Result<String, BackendError> {
         self.system.run(argv).map_err(BackendError)
+    }
+
+    /// Installs a route. `route` exits successfully when the kernel refuses one, and says so only
+    /// after the gateway on the line that names the route.
+    fn add_route(&mut self, route: &RouteEntry) -> Result<(), BackendError> {
+        let argv = add_arguments(route);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let printed = self.run(&argv)?;
+        let refusal = printed
+            .lines()
+            .filter_map(|line| line.split_once(": gateway "))
+            .find_map(|(_, rest)| rest.split_once(": "));
+        match refusal {
+            Some((_, reason)) => Err(BackendError(format!("{}: {reason}", argv.join(" ")))),
+            None => Ok(()),
+        }
     }
 
     /// Records the change before it is made, so a crash after the change can still be reverted.
@@ -404,37 +465,23 @@ impl<S: System> Backend for MacBackend<S> {
                 Ok(undo)
             }
             Action::AddRoute(route) => {
-                let destination = route.destination.to_string();
                 let undo = Undo {
                     action: action.clone(),
-                    steps: vec![command(&["route", "-n", "delete", "-host", &destination])],
+                    steps: vec![delete_arguments(route)],
                 };
                 self.journal(&undo)?;
-                self.run(&[
-                    "route",
-                    "-n",
-                    "add",
-                    "-host",
-                    &destination,
-                    &route.via.to_string(),
-                ])?;
+                self.add_route(route)?;
                 Ok(undo)
             }
             Action::RemoveRoute(route) => {
-                let destination = route.destination.to_string();
                 let undo = Undo {
                     action: action.clone(),
-                    steps: vec![command(&[
-                        "route",
-                        "-n",
-                        "add",
-                        "-host",
-                        &destination,
-                        &route.via.to_string(),
-                    ])],
+                    steps: vec![add_arguments(route)],
                 };
                 self.journal(&undo)?;
-                self.run(&["route", "-n", "delete", "-host", &destination])?;
+                let argv = delete_arguments(route);
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                self.run(&argv)?;
                 Ok(undo)
             }
             Action::AddSpreadRoute(_) | Action::RemoveSpreadRoute(_) => Err(BackendError(
@@ -690,8 +737,76 @@ mod tests {
         reconcile_routing(&mut backend, &desired).unwrap();
         let ran = &backend.system.ran;
         assert!(ran.contains(&"route -n delete -host 169.254.9.3".to_owned()));
-        assert!(ran.contains(&"route -n add -host 169.254.9.4 169.254.1.1".to_owned()));
+        assert!(ran.contains(
+            &"route -n add -host 169.254.9.4 169.254.1.1 -ifp bridge0 -proto1".to_owned()
+        ));
         assert!(ran.contains(&"sysctl -w net.inet.ip.forwarding=1".to_owned()));
+    }
+
+    fn own_address() -> RouteEntry {
+        RouteEntry {
+            destination: Ipv4Addr::new(169, 254, 2, 9),
+            via: Ipv4Addr::new(169, 254, 2, 9),
+            interface: "en13".into(),
+        }
+    }
+
+    /// Real `netstat -rn -f inet` rows from macOS 26 with a route linkd installed for a neighbour's
+    /// address (`UCS1`), the entries macOS keeps for the host's own address and for the hardware
+    /// addresses of two neighbours, one of them resolved through linkd's route, and a route through
+    /// a gateway. Interface names replaced.
+    const NETSTAT_ON_LINK: &str = "169.254            link#7             UCS                   en0      !\n169.254            link#14            UCSI                 en13      !\n169.254.1.9        2:0:0:0:0:1        UHLSW                 en0   1189\n169.254.2.9        link#14            UHLS1W               en13      !\n169.254.2.9/32     link#14            UCS1                 en13      !\n169.254.14.231/32  link#14            UCS                  en13      !\n169.254.50.1       169.254.2.9        UGHS1                en13       \n";
+
+    #[test]
+    fn a_route_to_a_neighbours_own_address_is_told_from_the_ones_macos_keeps() {
+        assert_eq!(
+            owned_routes(NETSTAT_ON_LINK),
+            [
+                own_address(),
+                RouteEntry {
+                    destination: Ipv4Addr::new(169, 254, 50, 1),
+                    via: Ipv4Addr::new(169, 254, 2, 9),
+                    interface: "en13".into(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_neighbours_own_address_is_pinned_to_its_cable() {
+        let mut backend = MacBackend::new(Fake::manual());
+        backend.apply(&Action::AddRoute(own_address())).unwrap();
+        let add = "route -n add -net 169.254.2.9/32 -interface en13 -cloning -proto1";
+        assert!(backend.system.ran.contains(&add.to_owned()));
+        let undo = backend.apply(&Action::RemoveRoute(own_address())).unwrap();
+        assert!(
+            backend
+                .system
+                .ran
+                .contains(&"route -n delete -net 169.254.2.9/32".to_owned())
+        );
+        assert_eq!(undo.steps[0].join(" "), add, "the undo restores it");
+    }
+
+    #[test]
+    fn a_route_the_kernel_refuses_is_an_error_though_the_command_succeeds() {
+        struct Refusing(Fake);
+        impl System for Refusing {
+            fn read(&self, p: &str) -> Option<String> {
+                self.0.read(p)
+            }
+            fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+                self.0.write(p, c)
+            }
+            fn run(&mut self, _: &[&str]) -> Result<String, String> {
+                // What macOS prints, with exit status 0, for a route that is already there.
+                Ok("add net 169.254.2.9: gateway en13: File exists\n".into())
+            }
+        }
+        let error = MacBackend::new(Refusing(Fake::manual()))
+            .apply(&Action::AddRoute(own_address()))
+            .unwrap_err();
+        assert!(error.0.ends_with(": File exists"), "{}", error.0);
     }
 
     /// What the backend reports as blocked, given the ports the registry lists and the hardware

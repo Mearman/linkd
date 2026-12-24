@@ -109,7 +109,9 @@ mod macos {
         for wanted in &routes {
             assert_eq!(interface_to(wanted.destination), wanted.interface);
         }
-        assert_eq!(owned(&mut backend), routes);
+        let mut installed = routes.to_vec();
+        installed.sort();
+        assert_eq!(owned(&mut backend), installed);
         let refused = backend.apply(&Action::AddRoute(routes[0].clone()));
         assert!(refused.is_err(), "the route is already there");
         for unwanted in routes {
@@ -122,6 +124,7 @@ mod macos {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use link_core::AddressSource;
     use link_windows::WindowsBackend;
 
     fn powershell(script: &str) -> String {
@@ -150,6 +153,9 @@ mod windows {
             "New-NetIPAddress -InterfaceAlias '{adapter}' -IPAddress 169.254.70.1 -PrefixLength 16 -PolicyStore ActiveStore"
         ));
         let mut backend = WindowsBackend::new(Host);
+        let inventory = backend.inventory().unwrap();
+        let interface = inventory.interfaces.iter().find(|i| i.name == adapter);
+        let address = interface.and_then(|i| i.address);
         let before = owned(&mut backend);
         let near = [169, 254, 70, 9];
         let routes = [
@@ -167,6 +173,10 @@ mod windows {
         powershell(&format!(
             "Remove-NetIPAddress -InterfaceAlias '{adapter}' -IPAddress 169.254.70.1 -Confirm:$false"
         ));
+        assert!(
+            matches!(address, Some((a, AddressSource::Manual)) if a.ip == Ipv4Addr::new(169, 254, 70, 1)),
+            "the address set by hand reads as {address:?}"
+        );
         assert_eq!(before, [], "the host's own address is no route of linkd's");
         assert_eq!(after, routes);
         assert_eq!(removed, []);

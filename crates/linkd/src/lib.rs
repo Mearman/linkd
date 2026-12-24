@@ -402,6 +402,7 @@ impl Node {
 
 pub mod config;
 pub mod daemon;
+pub mod declared;
 pub mod runtime;
 pub mod udp;
 

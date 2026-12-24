@@ -17,6 +17,8 @@ Every step that starts `linkd` needs a config file. It names this machine, the f
 }
 ```
 
+Optional keys: `status_file` (where the daemon publishes its status for tools on the host, with a standard path per operating system) and `links` (interfaces to treat as direct links, each `{"interface": "...", "medium": "thunderbolt|usb_ncm|lan|direct_ethernet"}`).
+
 Create the seed with `openssl rand -hex 32 > /etc/linkd/seed` under `umask 077`, write the config without peers, run `linkd pubkey config.json` on each host, then add each host's key to the others' configs.
 
 ## Windows backend
@@ -52,7 +54,9 @@ linkctl diagnose
 sudo linkd /path/to/config.json
 ```
 
-Each host's `linkctl status` should list the other as a neighbour on the cabled interface and no other. Each machine needs a config with its own signing seed and the peers' public keys (`linkd pubkey <config>` prints the key to pin).
+Each host's status file (`status_file` in the config; `/var/run/linkd-status.json` on macOS, `/run/linkd-status.json` on Linux, `C:\ProgramData\linkd\status.json` on Windows) should list the other as a neighbour on the cabled interface and no other. Each machine needs a config with its own signing seed and the peers' public keys (`linkd pubkey <config>` prints the key to pin). An interface the host's backend cannot recognise as a direct link (an adapter behind a dock) is declared under `links` with its medium.
+
+The same check over virtual links in Linux namespaces runs in CI (`crates/linkd/tests/netns.rs`); it does not stand in for this one, which has a physical cable, a physical NIC and each operating system.
 
 ## A free wired NIC beside a DHCP lease
 

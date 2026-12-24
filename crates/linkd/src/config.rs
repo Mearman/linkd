@@ -1,7 +1,37 @@
 //! The daemon's configuration file: who this machine is and which peers it trusts.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use link_core::Medium;
 use serde::Deserialize;
+
+/// The medium a configured link is declared to be.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkMedium {
+    Thunderbolt,
+    UsbNcm,
+    Lan,
+    DirectEthernet,
+}
+
+impl From<LinkMedium> for Medium {
+    fn from(medium: LinkMedium) -> Self {
+        match medium {
+            LinkMedium::Thunderbolt => Medium::Thunderbolt,
+            LinkMedium::UsbNcm => Medium::UsbNcm,
+            LinkMedium::Lan => Medium::Lan,
+            LinkMedium::DirectEthernet => Medium::DirectEthernet,
+        }
+    }
+}
+
+/// An interface the operator declares to be a direct link, for one the backend cannot recognise
+/// from the hardware it sits on, such as a virtual Ethernet pair or an adapter behind a dock.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct LinkConfig {
+    pub interface: String,
+    pub medium: LinkMedium,
+}
 
 #[derive(Deserialize)]
 pub struct PeerConfig {
@@ -22,6 +52,9 @@ pub struct Config {
     /// notifier; the platform's standard path when the configuration names none.
     #[serde(default = "default_status_file")]
     pub status_file: String,
+    /// Interfaces to treat as direct links whatever the backend makes of them.
+    #[serde(default)]
+    pub links: Vec<LinkConfig>,
 }
 
 fn default_status_file() -> String {
@@ -109,6 +142,34 @@ mod tests {
         assert_eq!(default.status_file, link_status::DEFAULT_PATH);
         let named = Config::parse(&format!(r#"{{{base},"status_file":"/s.json"}}"#)).unwrap();
         assert_eq!(named.status_file, "/s.json");
+    }
+
+    #[test]
+    fn declared_links_default_to_none_and_name_a_medium() {
+        let base = r#""machine":"A","signing_key_file":"/k","peers":[],"tick_ms":1"#;
+        assert!(
+            Config::parse(&format!("{{{base}}}"))
+                .unwrap()
+                .links
+                .is_empty()
+        );
+        let config = Config::parse(&format!(
+            r#"{{{base},"links":[{{"interface":"veth0","medium":"direct_ethernet"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.links,
+            [LinkConfig {
+                interface: "veth0".into(),
+                medium: LinkMedium::DirectEthernet
+            }]
+        );
+        assert!(
+            Config::parse(&format!(
+                r#"{{{base},"links":[{{"interface":"veth0","medium":"carrier_pigeon"}}]}}"#
+            ))
+            .is_err()
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::Send;
 use crate::daemon::{Daemon, Prober};
-use link_core::reconcile::{Backend, BackendError};
+use link_core::reconcile::Backend;
 
 /// Frames in and out of the host's network interfaces.
 pub trait Transport {
@@ -68,9 +68,11 @@ impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
         }
     }
 
-    /// Handles every waiting frame, then ticks if the interval has passed. Fails at the first
-    /// backend error from a tick.
-    pub fn step(&mut self) -> Result<(), BackendError> {
+    /// Handles every waiting frame, then ticks if the interval has passed. A cable can be
+    /// unplugged between a tick's read of the host and a change to it, so a tick that fails does
+    /// not end the loop: what it had to send is sent, [`Daemon::round_failure`] says why it
+    /// failed, and the next one starts from a fresh read.
+    pub fn step(&mut self) {
         while let Some((interface, bytes)) = self.transport.recv() {
             let out = self.daemon.receive(&interface, &bytes);
             self.flush(out);
@@ -78,11 +80,13 @@ impl<B: Backend, P: Prober, T: Transport, C: Clock> Runtime<B, P, T, C> {
         let now = self.clock.now_ms();
         if now >= self.next_tick_ms {
             self.next_tick_ms = now + self.interval_ms;
-            let out = self.daemon.tick()?;
+            let out = match self.daemon.tick() {
+                Ok(sends) => sends,
+                Err(failed) => failed.sends,
+            };
             self.transport_failures = self.transport.sync(self.daemon.node().interfaces());
             self.flush(out);
         }
-        Ok(())
     }
 }
 
@@ -191,8 +195,8 @@ mod tests {
             clock.clone(),
         );
         for _ in 0..3 {
-            a.step().unwrap();
-            b.step().unwrap();
+            a.step();
+            b.step();
             clock.0.set(clock.0.get() + 1_000);
         }
         assert_eq!(
@@ -203,6 +207,46 @@ mod tests {
             b.daemon().node().neighbours(),
             vec![("bridge0".into(), "A".into())]
         );
+    }
+
+    #[test]
+    fn a_failed_tick_still_sends_what_it_had_and_the_loop_goes_on() {
+        let clock = Manual(Rc::new(Cell::new(0)));
+        let (ca, mut cb) = pair();
+        let mut a = runtime(
+            "A",
+            1,
+            ("B", 2),
+            Ipv4Addr::new(169, 254, 1, 1),
+            ca,
+            clock.clone(),
+        );
+        a.daemon.backend_mut().vanished = Some("bridge0".into());
+        let hello = link_proto::seal(
+            &link_proto::Message::Hello(link_proto::Hello {
+                machine: "B".into(),
+                seq: 1,
+                address: Some(Ipv4Addr::new(169, 254, 1, 2)),
+            }),
+            &key(2),
+        );
+        a.step();
+        // Taken in between ticks, so that every frame after this one comes from the failed tick.
+        cb.send("bridge0", &hello);
+        clock.0.set(500);
+        a.step();
+        while cb.recv().is_some() {}
+        clock.0.set(1_000);
+        a.step();
+        assert_eq!(
+            a.daemon().round_failure(),
+            Some("Cannot find device bridge0")
+        );
+        assert!(cb.recv().is_some(), "the hello of the failed tick was sent");
+        a.daemon.backend_mut().vanished = None;
+        clock.0.set(2_000);
+        a.step();
+        assert_eq!(a.daemon().round_failure(), None);
     }
 
     #[test]
@@ -217,10 +261,10 @@ mod tests {
             ca,
             clock.clone(),
         );
-        a.step().unwrap();
+        a.step();
         let ticks_after_first = a.daemon().node().neighbours().len();
         clock.0.set(500);
-        a.step().unwrap();
+        a.step();
         assert_eq!(a.next_tick_ms, 1_000, "no tick was taken at 500 ms");
         assert_eq!(ticks_after_first, 0);
     }
@@ -240,11 +284,11 @@ mod tests {
             clock.clone(),
         );
         assert!(a.transport_failures().is_empty());
-        a.step().unwrap();
+        a.step();
         assert_eq!(*synced.borrow(), vec![vec!["bridge0".to_owned()]]);
         assert_eq!(a.transport_failures(), ["bridge0: no interface index"]);
         clock.0.set(500);
-        a.step().unwrap();
+        a.step();
         assert_eq!(synced.borrow().len(), 1, "no tick, no sync");
     }
 }

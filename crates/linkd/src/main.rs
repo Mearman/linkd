@@ -108,10 +108,11 @@ fn start() -> Result<(), String> {
         .with_measurements(measurements);
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);
     let mut reported = Vec::new();
+    let mut round_failure: Option<String> = None;
     let mut published = None;
     let mut publish_error = None;
     loop {
-        runtime.step().map_err(|e| e.0)?;
+        runtime.step();
         // Tools on this host read the status file, so it is replaced whenever the status changes. A
         // failure to write it does not stop the daemon, which still serves its links, but is said
         // once per distinct error.
@@ -128,6 +129,14 @@ fn start() -> Result<(), String> {
                 }
                 Err(_) => {}
             }
+        }
+        // A failed round is tried again on the next tick, so say so once per distinct failure.
+        let failure = runtime.daemon().round_failure();
+        if failure != round_failure.as_deref() {
+            if let Some(failure) = failure {
+                eprintln!("linkd: {failure}");
+            }
+            round_failure = failure.map(str::to_owned);
         }
         // An interface the transport cannot serve is retried every tick, so say so once per change.
         if runtime.transport_failures() != reported.as_slice() {

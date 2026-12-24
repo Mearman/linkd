@@ -1104,6 +1104,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_host_that_filters_in_front_of_its_routes_has_both_and_loses_the_spread_with_a_cable() {
+        let mut d = spread_daemon(Some(Spreading::PerFlowOverRoutes), Some(gain()));
+        let per_flow = spread_daemon(Some(Spreading::PerFlow), Some(gain()));
+        let per_destination = spread_daemon(Some(Spreading::PerDestination), Some(gain()));
+        assert_eq!(
+            d.backend.inventory.spread,
+            per_flow.backend.inventory.spread
+        );
+        assert_eq!(
+            d.backend.inventory.routes,
+            per_destination.backend.inventory.routes
+        );
+        let before = d.backend.applied.len();
+        d.tick().unwrap();
+        assert_eq!(
+            d.backend.applied.len(),
+            before,
+            "the next tick changes nothing"
+        );
+
+        d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
+        d.tick().unwrap();
+        assert_eq!(d.backend.inventory.spread, []);
+        assert!(!d.backend.inventory.routes.is_empty());
+        assert!(
+            d.backend
+                .inventory
+                .routes
+                .iter()
+                .all(|r| r.interface == "bridge0")
+        );
+    }
+
+    #[test]
     fn a_host_with_one_gateway_per_route_shares_nothing_without_a_measured_gain() {
         let d = spread_daemon(Some(Spreading::PerDestination), None);
         assert_eq!(d.backend.inventory.routes, one_path_each());

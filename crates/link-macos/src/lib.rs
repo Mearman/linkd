@@ -1,5 +1,5 @@
 //! macOS backend: reads the Thunderbolt Bridge from `networksetup`, `ifconfig`, `route` and
-//! `system_profiler`, and applies planner actions through `networksetup`.
+//! `system_profiler`, and applies planner actions through `networksetup`, `route` and `pfctl`.
 //!
 //! Every host interaction goes through [`System`], so parsing and apply logic are tested against
 //! output captured from a real Mac without touching one.
@@ -7,7 +7,9 @@
 use link_core::journal::{self, command};
 use link_core::reconcile::{Backend, BackendError, Capture, Revert, Spreading, Undo};
 use link_core::system::System;
-use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
+use link_core::{
+    Action, Address, AddressSource, Interface, Inventory, Medium, NextHop, RouteEntry, SpreadRoute,
+};
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
@@ -29,6 +31,70 @@ const USB_LEGACY_PROFILE: &[&str] = &["system_profiler", "SPUSBDataType", "-json
 const THUNDERBOLT_PROFILE: &[&str] = &["system_profiler", "SPThunderboltDataType", "-json"];
 const SYSCTL_FORWARD: &[&str] = &["sysctl", "-n", "net.inet.ip.forwarding"];
 const NETSTAT_ROUTES: &[&str] = &["netstat", "-rn", "-f", "inet"];
+/// The packet filter's main rules, whether it is on, and the rule sets under Apple's anchor. Only root
+/// may read them.
+const FILTER_RULES: &[&str] = &["pfctl", "-s", "rules"];
+const FILTER_INFO: &[&str] = &["pfctl", "-s", "info"];
+const FILTER_ANCHORS: &[&str] = &["pfctl", "-a", "com.apple", "-s", "Anchors"];
+/// Who asked for the packet filter to be on, by the token each was given.
+const FILTER_REFERENCES: &[&str] = &["pfctl", "-s", "References"];
+
+/// The main rule that evaluates every rule set directly under `com.apple`. macOS's own
+/// `/etc/pf.conf` has it, so a rule set there takes effect without a change to that file.
+const FILTER_ANCHOR_RULE: &str = "anchor \"com.apple/*\" all";
+/// The start of the name of each rule set of linkd's, which ends with the destination it spreads.
+const SPREAD_ANCHOR: &str = "com.apple/linkd.";
+
+/// The packet filter rules that spread the flows to an address over its next hops. The filter picks a
+/// next hop for a connection when it opens and keeps to it, in the order of the pool. The second
+/// rule is for the connections the other end opens, whose first packet from here is the answer.
+///
+/// A rule without `quick` gives way to a later one, so what the user's own rules block after Apple's
+/// anchor stays blocked.
+fn spread_rules(route: &SpreadRoute) -> String {
+    let pool: Vec<String> = route
+        .hops
+        .iter()
+        .map(|hop| format!("({} {})", hop.interface, hop.via))
+        .collect();
+    let pool = pool.join(", ");
+    let destination = route.destination;
+    format!(
+        "pass out route-to {{ {pool} }} round-robin inet proto {{ tcp, udp }} from any to {destination} keep state\n\
+         pass out route-to {{ {pool} }} round-robin inet proto tcp from any to {destination} flags SA/SA keep state\n"
+    )
+}
+
+/// The next hops in rules that [`spread_rules`] wrote, as `pfctl` prints them, or `None` for a rule set
+/// that has been emptied: `pfctl` lists its name all the same.
+fn spread_hops(rules: &str) -> Option<Vec<NextHop>> {
+    let (_, rest) = rules.lines().next()?.split_once("route-to { ")?;
+    let (pool, _) = rest.split_once(" }")?;
+    let mut hops = pool
+        .split(", ")
+        .map(|hop| {
+            let hop = hop.strip_prefix('(')?.strip_suffix(')')?;
+            let (interface, via) = hop.split_once(' ')?;
+            Some(NextHop {
+                via: via.parse().ok()?,
+                interface: interface.to_owned(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    hops.sort();
+    Some(hops)
+}
+
+/// The commands that stop spreading the flows to an address. The filter remembers the cable of each
+/// open connection beside its rules, so it is made to forget them as well: the connections go on over
+/// the route, which matters most when the cable has gone.
+fn stop_spreading(destination: Ipv4Addr) -> Vec<Vec<String>> {
+    let anchor = format!("{SPREAD_ANCHOR}{destination}");
+    vec![
+        command(&["pfctl", "-a", &anchor, "-F", "rules"]),
+        command(&["pfctl", "-k", "0.0.0.0/0", "-k", &destination.to_string()]),
+    ]
+}
 
 #[derive(Deserialize)]
 struct Profile {
@@ -228,11 +294,16 @@ fn is_wired_ethernet_port(port: &str) -> bool {
 /// no default route, which nothing is using.
 pub struct MacBackend<S: System> {
     system: S,
+    /// Whether the packet filter would evaluate linkd's rules, as of the last inventory.
+    filters: bool,
 }
 
 impl<S: System> MacBackend<S> {
     pub fn new(system: S) -> Self {
-        Self { system }
+        Self {
+            system,
+            filters: false,
+        }
     }
 
     fn run(&mut self, argv: &[&str]) -> Result<String, BackendError> {
@@ -253,6 +324,53 @@ impl<S: System> MacBackend<S> {
             Some((_, reason)) => Err(BackendError(format!("{}: {reason}", argv.join(" ")))),
             None => Ok(()),
         }
+    }
+
+    fn filter_is_on(&mut self) -> Result<bool, BackendError> {
+        Ok(self.run(FILTER_INFO)?.starts_with("Status: Enabled"))
+    }
+
+    /// The addresses linkd has a rule set for, emptied ones included.
+    fn spread_anchors(&mut self) -> Result<Vec<Ipv4Addr>, BackendError> {
+        Ok(self
+            .run(FILTER_ANCHORS)?
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(SPREAD_ANCHOR)?.parse().ok())
+            .collect())
+    }
+
+    /// Reads what the packet filter spreads, which is nothing while it is off. Also notes whether it
+    /// would take rules at all: it answers only root, and a `/etc/pf.conf` of the user's own may leave
+    /// Apple's anchor out.
+    fn spread_routes(&mut self) -> Result<Vec<SpreadRoute>, BackendError> {
+        self.filters = self
+            .system
+            .run(FILTER_RULES)
+            .is_ok_and(|rules| rules.lines().any(|rule| rule.trim() == FILTER_ANCHOR_RULE));
+        if !self.filters || !self.filter_is_on()? {
+            return Ok(Vec::new());
+        }
+        let mut spread = Vec::new();
+        for destination in self.spread_anchors()? {
+            let anchor = format!("{SPREAD_ANCHOR}{destination}");
+            let rules = self.run(&["pfctl", "-a", &anchor, "-s", "rules"])?;
+            if let Some(hops) = spread_hops(&rules) {
+                spread.push(SpreadRoute { destination, hops });
+            }
+        }
+        Ok(spread)
+    }
+
+    /// Turns the packet filter on and returns the command that gives it up again. macOS counts who
+    /// asked for it, so giving it up turns it off only when nothing else wants it on.
+    fn turn_filter_on(&mut self) -> Result<Vec<String>, BackendError> {
+        // `pfctl` prints the token on its standard error.
+        let printed = self.run(&["sh", "-c", "exec pfctl -E 2>&1"])?;
+        let token = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("Token : "))
+            .ok_or_else(|| BackendError(format!("pfctl -E gave no token: {}", printed.trim())))?;
+        Ok(command(&["pfctl", "-X", token.trim()]))
     }
 
     /// Records the change before it is made, so a crash after the change can still be reverted.
@@ -294,6 +412,7 @@ impl<S: System> Backend for MacBackend<S> {
             .map(str::to_owned);
         let forwarding = self.run(SYSCTL_FORWARD)?.trim() == "1";
         let routes = owned_routes(&self.run(NETSTAT_ROUTES)?);
+        let spread = self.spread_routes()?;
         let mut interfaces = Vec::new();
         if let Some(bridge) = bridge {
             let ifconfig = self.run(&["ifconfig", &bridge])?;
@@ -351,15 +470,20 @@ impl<S: System> Backend for MacBackend<S> {
             blocked_accessories,
             forwarding,
             routes,
+            spread,
             interfaces,
             ..Inventory::default()
         })
     }
 
-    /// The kernel holds one route per destination and refuses a second, so no destination has two
-    /// gateways.
+    /// Traffic that is not bound to an interface follows one route per destination, so the flows to one
+    /// address are spread by the packet filter, where it takes linkd's rules.
     fn spreading(&self) -> Option<Spreading> {
-        Some(Spreading::PerDestination)
+        Some(if self.filters {
+            Spreading::PerFlowOverRoutes
+        } else {
+            Spreading::PerDestination
+        })
     }
 
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
@@ -368,6 +492,9 @@ impl<S: System> Backend for MacBackend<S> {
             Capture::command("route-default", DEFAULT_ROUTE),
             Capture::command("sysctl-forwarding", SYSCTL_FORWARD),
             Capture::command("netstat-inet", NETSTAT_ROUTES),
+            Capture::command("pf-rules", FILTER_RULES),
+            Capture::command("pf-info", FILTER_INFO),
+            Capture::command("pf-anchors", FILTER_ANCHORS),
             Capture::command("thunderbolt-profile.json", THUNDERBOLT_PROFILE),
             Capture::command("bridge-info", &["networksetup", "-getinfo", BRIDGE_PORT]),
             Capture::command("ioreg-ports", PORTS_REGISTRY),
@@ -390,6 +517,19 @@ impl<S: System> Backend for MacBackend<S> {
                 ],
             ),
         ];
+        // Without root there is no list to go by, which `pf-anchors` records.
+        for destination in self.spread_anchors().unwrap_or_default() {
+            captures.push(Capture::command(
+                &format!("pf-spread-{destination}"),
+                &[
+                    "pfctl",
+                    "-a",
+                    &format!("{SPREAD_ANCHOR}{destination}"),
+                    "-s",
+                    "rules",
+                ],
+            ));
+        }
         let ports = self.run(HARDWARE_PORTS)?;
         for (_, device) in hardware_ports(&ports) {
             captures.push(Capture::command(
@@ -490,9 +630,48 @@ impl<S: System> Backend for MacBackend<S> {
                 self.run(&argv)?;
                 Ok(undo)
             }
-            Action::AddSpreadRoute(_) | Action::RemoveSpreadRoute(_) => Err(BackendError(
-                "macOS routes a destination through one gateway, so it cannot spread flows".into(),
-            )),
+            Action::AddSpreadRoute(route) => {
+                let destination = route.destination;
+                let mut steps = stop_spreading(destination);
+                // The token to give the filter up with is known only once it is on, so this comes
+                // before the journal. It changes nothing by itself: linkd's rules are not loaded yet.
+                let give_up = if self.filter_is_on()? {
+                    None
+                } else {
+                    Some(self.turn_filter_on()?)
+                };
+                steps.extend(give_up.clone());
+                let undo = Undo {
+                    action: action.clone(),
+                    steps,
+                };
+                if let Err(error) = self.journal(&undo) {
+                    if let Some(give_up) = give_up {
+                        self.undo(&give_up)?;
+                    }
+                    return Err(error);
+                }
+                let path = format!("/var/db/linkd/spread-{destination}.conf");
+                self.system
+                    .write(&path, &spread_rules(route))
+                    .map_err(BackendError)?;
+                let anchor = format!("{SPREAD_ANCHOR}{destination}");
+                self.run(&["pfctl", "-a", &anchor, "-f", &path])?;
+                Ok(undo)
+            }
+            Action::RemoveSpreadRoute(route) => {
+                // There is nothing to put back: the entry that added the rules only takes them away.
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: Vec::new(),
+                };
+                self.journal(&undo)?;
+                for step in stop_spreading(route.destination) {
+                    let step: Vec<&str> = step.iter().map(String::as_str).collect();
+                    self.run(&step)?;
+                }
+                Ok(undo)
+            }
             Action::MarkUnmanaged { interface } | Action::ReturnToManager { interface } => {
                 Err(BackendError(format!(
                     "macOS has no network manager to leave {interface} alone"
@@ -520,6 +699,12 @@ impl<S: System> Revert for MacBackend<S> {
                 Ok(())
             }
             ["route", "-n", "add", ..] => Ok(()),
+            // The filter forgets who asked for it when the machine restarts, and it is off then.
+            ["pfctl", "-X", token] if ran.is_err() => {
+                let held = self.run(FILTER_REFERENCES)?;
+                let held = held.split_whitespace().any(|word| word == *token);
+                if held { ran.map(|_| ()) } else { Ok(()) }
+            }
             ["networksetup", _, port, ..] if ran.is_err() => {
                 let ports = self.run(HARDWARE_PORTS)?;
                 let there = hardware_ports(&ports).iter().any(|(name, _)| name == port);
@@ -634,6 +819,11 @@ mod tests {
         ran: Vec<String>,
         /// Every command that changes the host fails.
         refusing: bool,
+        /// The main rules of the packet filter, or `None` where it does not answer.
+        filter_rules: Option<String>,
+        filter_on: bool,
+        /// The rules loaded for each address by linkd, as `pfctl` prints them.
+        spread: std::collections::BTreeMap<String, String>,
     }
 
     impl Fake {
@@ -646,6 +836,9 @@ mod tests {
                 getinfo: GETINFO_MANUAL.into(),
                 ran: Vec::new(),
                 refusing: false,
+                filter_rules: None,
+                filter_on: false,
+                spread: std::collections::BTreeMap::new(),
             }
         }
     }
@@ -672,7 +865,31 @@ mod tests {
                 ["ifconfig", _] => Ok(String::new()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
+                ["pfctl", "-s", "rules"] => self
+                    .filter_rules
+                    .clone()
+                    .ok_or_else(|| "pfctl: /dev/pf: Permission denied".into()),
+                ["pfctl", "-s", "info"] => Ok(if self.filter_on {
+                    "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n".into()
+                } else {
+                    "Status: Disabled                              Debug: Urgent\n".into()
+                }),
+                ["pfctl", "-s", "References"] => Ok(PF_REFERENCES.into()),
+                ["pfctl", "-a", "com.apple", "-s", "Anchors"] => {
+                    let mut anchors = String::from("  com.apple/250.ApplicationFirewall\n");
+                    for destination in self.spread.keys() {
+                        anchors += &format!("  com.apple/linkd.{destination}\n");
+                    }
+                    Ok(anchors)
+                }
+                ["pfctl", "-a", anchor, "-s", "rules"] => {
+                    Ok(self.spread[anchor.strip_prefix("com.apple/linkd.").unwrap()].clone())
+                }
                 _ if self.refusing => Err("refused".into()),
+                ["sh", "-c", "exec pfctl -E 2>&1"] => {
+                    self.ran.push("pfctl -E".into());
+                    Ok("pf enabled\nToken : 6261551520587914475\n".into())
+                }
                 other => {
                     self.ran.push(other.join(" "));
                     Ok(String::new())
@@ -1156,5 +1373,110 @@ mod tests {
             "networksetup,-setv4off,USB LAN",
         ];
         assert_eq!(undone(true, &steps), [true; 3]);
+    }
+
+    /// The main rules macOS loads from its own `/etc/pf.conf`, and the list of who asked for the packet
+    /// filter, as macOS 26 prints them.
+    const PF_RULES: &str =
+        "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
+    const PF_REFERENCES: &str = "TOKENS:\nPID      Process Name                 TOKEN                    TIMESTAMP\n1684     pfctl                        6261551520587914475      0 days 00:00:00\n";
+    /// The rules for one address, as macOS 26 prints them.
+    const PF_SPREAD: &str = "pass out route-to { (en8 169.254.1.2), (en9 169.254.7.2) } round-robin inet proto tcp from any to 169.254.1.2 flags S/SA keep state\npass out route-to { (en8 169.254.1.2), (en9 169.254.7.2) } round-robin inet proto udp from any to 169.254.1.2 keep state\npass out route-to { (en8 169.254.1.2), (en9 169.254.7.2) } round-robin inet proto tcp from any to 169.254.1.2 flags SA/SA keep state\n";
+
+    fn spread_to(destination: Ipv4Addr) -> SpreadRoute {
+        let hop = |third, interface: &str| NextHop {
+            via: Ipv4Addr::new(169, 254, third, 2),
+            interface: interface.into(),
+        };
+        SpreadRoute {
+            destination,
+            hops: vec![hop(1, "en8"), hop(7, "en9")],
+        }
+    }
+
+    fn filtering(on: bool) -> Fake {
+        Fake {
+            filter_rules: Some(PF_RULES.into()),
+            filter_on: on,
+            ..Fake::manual()
+        }
+    }
+
+    #[test]
+    fn the_filters_rules_for_an_address_are_read_back_as_its_spread_route() {
+        let peer = Ipv4Addr::new(169, 254, 1, 2);
+        let mut fake = filtering(true);
+        fake.spread.insert(peer.to_string(), PF_SPREAD.into());
+        fake.spread.insert("169.254.1.3".into(), String::new());
+        let mut backend = MacBackend::new(fake);
+        assert_eq!(backend.inventory().unwrap().spread, [spread_to(peer)]);
+        backend.system.filter_on = false;
+        assert_eq!(
+            backend.inventory().unwrap().spread,
+            [],
+            "rules in a filter that is off spread nothing"
+        );
+    }
+
+    #[test]
+    fn flows_are_spread_only_where_the_filter_takes_rules() {
+        let without_apples_anchor = "pass out all flags S/SA keep state\n";
+        for (rules, spreading) in [
+            (Some(PF_RULES), Spreading::PerFlowOverRoutes),
+            (Some(without_apples_anchor), Spreading::PerDestination),
+            (None, Spreading::PerDestination),
+        ] {
+            let mut backend = MacBackend::new(Fake {
+                filter_rules: rules.map(str::to_owned),
+                ..Fake::manual()
+            });
+            backend.inventory().unwrap();
+            assert_eq!(backend.spreading(), Some(spreading), "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn spreading_turns_the_filter_on_once_and_the_undo_gives_it_up() {
+        let route = spread_to(Ipv4Addr::new(169, 254, 1, 2));
+        let load = "pfctl -a com.apple/linkd.169.254.1.2 -f /var/db/linkd/spread-169.254.1.2.conf";
+        let stop = [
+            "pfctl -a com.apple/linkd.169.254.1.2 -F rules",
+            "pfctl -k 0.0.0.0/0 -k 169.254.1.2",
+        ];
+        let apply = |on: bool| {
+            let mut backend = MacBackend::new(filtering(on));
+            let undo = backend
+                .apply(&Action::AddSpreadRoute(route.clone()))
+                .unwrap();
+            let undo: Vec<String> = undo.steps.iter().map(|step| step.join(" ")).collect();
+            (backend.system.ran, undo)
+        };
+        let (ran, undo) = apply(false);
+        assert_eq!(ran[0], "pfctl -E");
+        assert!(ran[1].starts_with("journal /var/db/linkd/journal"));
+        assert_eq!(ran.last().unwrap(), load);
+        let rules = spread_rules(&route);
+        assert_eq!(spread_hops(&rules), Some(route.hops.clone()));
+        let (opened_here, opened_there) = rules.trim_end().split_once('\n').unwrap();
+        assert!(!opened_here.contains("flags"), "{opened_here}");
+        assert!(opened_there.contains("flags SA/SA"), "{opened_there}");
+        assert_eq!(undo[..2], stop);
+        assert_eq!(undo[2..], ["pfctl -X 6261551520587914475"]);
+        let (ran, undo) = apply(true);
+        assert!(!ran.contains(&"pfctl -E".to_owned()));
+        assert_eq!(undo, stop);
+
+        let mut backend = MacBackend::new(filtering(true));
+        backend.apply(&Action::RemoveSpreadRoute(route)).unwrap();
+        assert_eq!(backend.system.ran[1..], stop);
+    }
+
+    #[test]
+    fn giving_the_filter_up_fails_only_while_the_request_is_held() {
+        let steps = [
+            "pfctl,-X,6261551520587914475",
+            "pfctl,-X,13807629332567056856",
+        ];
+        assert_eq!(undone(true, &steps), [false, true]);
     }
 }

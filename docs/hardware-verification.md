@@ -113,6 +113,8 @@ The output gives each cable's Mbit/s alone, both together, and the decision (`Sp
 ```sh
 ip route show proto 99    # Linux: one route to each address of the second and third hosts, with a nexthop per cable
 netstat -rn -f inet       # macOS: each of the second host's addresses on its own cable, those of the hosts behind it over the cables in turn
+sudo pfctl -a com.apple -s Anchors    # macOS: com.apple/linkd.<address> for each of those addresses
+sudo pfctl -a com.apple/linkd.<address> -s rules    # macOS: a route-to pool with a next hop per cable
 ```
 
-Run a few parallel TCP streams from the near host to the second, then to the third, and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. That is the check for Linux, where flows to one address are spread. macOS and Windows share out addresses, not flows, so there run one stream to each of the second host's two addresses, or to two addresses behind it, and expect one cable each (`netstat -I <interface> -b` on macOS). Whether real cables gain from it is what this run decides.
+Run a few parallel TCP streams from the near host to the second, then to the third, and read each cable's byte counters (`ip -s link`, or `netstat -I <interface> -b` on macOS); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. That is the check for Linux and macOS, where flows to one address are spread. On macOS also compare the throughput with the one cable's, since the packet filter handles every packet, and unplug one cable during the streams, which should all continue. Windows shares out addresses, not flows, so there run one stream to each of the second host's two addresses, or to two addresses behind it, and expect one cable each. Whether real cables gain from it is what this run decides.

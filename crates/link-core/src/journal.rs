@@ -50,10 +50,15 @@ fn decode(line: &str) -> Vec<Vec<String>> {
 }
 
 /// Appends an entry to the journal at `path`. Fails loudly, since a change that cannot be
-/// journalled must not be made.
+/// journalled must not be made. An entry equal to the newest one is not repeated: the change it
+/// belongs to was refused and is being tried again, and one entry undoes it whichever try succeeds.
 pub fn append(system: &mut impl System, path: &str, undo: &Undo) -> Result<(), String> {
     let mut text = system.read(path).unwrap_or_default();
-    text.push_str(&encode(undo)?);
+    let entry = encode(undo)?;
+    if text.lines().last() == Some(entry.as_str()) {
+        return Ok(());
+    }
+    text.push_str(&entry);
     text.push('\n');
     system.write(path, &text)
 }
@@ -122,6 +127,18 @@ mod tests {
             },
             steps,
         }
+    }
+
+    #[test]
+    fn a_change_that_is_tried_again_is_journalled_once() {
+        let mut fake = Fake::default();
+        let first = entry("a", vec![command(&["undo", "a"])]);
+        let second = entry("b", vec![command(&["undo", "b"])]);
+        for undo in [&first, &second, &second, &second] {
+            append(&mut fake, "/journal", undo).unwrap();
+        }
+        assert_eq!(revert(&mut fake, "/journal").unwrap(), 2);
+        assert_eq!(fake.ran, ["undo b", "undo a"]);
     }
 
     #[test]

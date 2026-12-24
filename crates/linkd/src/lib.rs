@@ -94,6 +94,25 @@ impl Node {
         }
     }
 
+    /// The interfaces this node sends hellos on.
+    pub fn interfaces(&self) -> &[String] {
+        &self.interfaces
+    }
+
+    /// Stops using an interface that is no longer a direct link: forgets its address and its
+    /// peers, and floods the changed link-state. Dropping one not in use changes nothing.
+    pub fn drop_interface(&mut self, name: &str) -> Vec<Send> {
+        let before = self.interfaces.len();
+        self.interfaces.retain(|i| i != name);
+        self.addresses.remove(name);
+        let had_peers = self.direct.keys().any(|(i, _)| i == name);
+        if before == self.interfaces.len() && !had_peers {
+            return Vec::new();
+        }
+        self.direct.retain(|(i, _), _| i != name);
+        self.advertise()
+    }
+
     /// The peers heard directly, as (interface, peer) pairs.
     pub fn neighbours(&self) -> Vec<(String, String)> {
         self.direct.keys().cloned().collect()
@@ -133,6 +152,11 @@ impl Node {
     /// Records this machine's address on an interface, so hellos and adverts carry it.
     pub fn set_address(&mut self, interface: impl Into<String>, address: Ipv4Addr) {
         self.addresses.insert(interface.into(), address);
+    }
+
+    /// Forgets this machine's address on an interface that no longer has one.
+    pub fn clear_address(&mut self, interface: &str) {
+        self.addresses.remove(interface);
     }
 
     fn next_seq(&mut self) -> u64 {

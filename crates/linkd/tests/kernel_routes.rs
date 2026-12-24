@@ -162,12 +162,12 @@ mod windows {
     #[test]
     #[ignore = "needs Administrator; changes addresses and routes"]
     fn linkds_routes_are_told_from_the_ones_windows_keeps_for_the_hosts_own_addresses() {
-        // An adapter that is up, that IPv4 is bound to (a virtual function under a host's own network
-        // adapter has none) and that does not carry the default route, so the host stays reachable.
+        // A virtual adapter of the host's own that is up and does not carry the default route, so the
+        // host stays reachable. A virtual function under the host's network adapter is no use: IPv4 is
+        // unbound from it at a moment of Windows' choosing.
         let adapter = powershell(
             "$uplinks = (Get-NetRoute -DestinationPrefix 0.0.0.0/0).InterfaceIndex; \
-             $ipv4 = (Get-NetIPInterface -AddressFamily IPv4).ifIndex; \
-             (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -in $ipv4 -and $_.ifIndex -notin $uplinks } | Select-Object -First 1).Name",
+             (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -like 'Hyper-V Virtual Ethernet Adapter*' -and $_.ifIndex -notin $uplinks } | Select-Object -First 1).Name",
         );
         assert!(!adapter.is_empty(), "no adapter to test with");
         powershell(&format!(

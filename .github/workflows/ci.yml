@@ -30,8 +30,15 @@ jobs:
         run: |
           cargo test -p linkd --test kernel_routes --locked --no-run
           sudo env "PATH=$PATH" "HOME=$HOME" cargo test -p linkd --test kernel_routes --locked -- --ignored --nocapture
+      # The Windows test needs an adapter besides the runner's uplink, and not every runner has one: a
+      # container network of its own gives it a virtual adapter.
       - if: runner.os == 'Windows'
-        run: cargo test -p linkd --test kernel_routes --locked -- --ignored --nocapture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Start-Service docker
+          docker network create --driver nat linkd-test
+          cargo test -p linkd --test kernel_routes --locked -- --ignored --nocapture
 
   # Two real daemons in network namespaces joined by virtual Ethernet pairs: the kernel's multicast
   # delivery and each frame's source scope id under the real transport. Kernel-level evidence on

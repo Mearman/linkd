@@ -214,7 +214,9 @@ impl<S: System> Backend for LinuxBackend<S> {
         let routes: Vec<IpRouteEntry> =
             serde_json::from_str(&self.system.run(IP_ROUTE_DEFAULT).map_err(BackendError)?)
                 .map_err(|e| BackendError(format!("ip -j route: {e}")))?;
-        let nm = self.system.run(NMCLI_DEVICES).map_err(BackendError)?;
+        // nmcli is absent on a headless host and fails while NetworkManager is not running; in
+        // both cases nothing is managed, so there is nothing to leave alone.
+        let nm = self.system.run(NMCLI_DEVICES).unwrap_or_default();
         let managed = |name: &str| {
             nm.lines()
                 .filter_map(|l| l.split_once(':'))
@@ -231,35 +233,37 @@ impl<S: System> Backend for LinuxBackend<S> {
         let interfaces = addrs
             .into_iter()
             .map(|entry| {
-                let address = entry
-                    .addr_info
-                    .iter()
-                    .find(|a| a.family == "inet")
-                    .and_then(|a| {
-                        let ip = a.local.parse().ok()?;
-                        let source = if ip_is_link_local(ip) {
-                            AddressSource::Automatic
-                        } else {
-                            AddressSource::Manual
-                        };
-                        Some((
-                            Address {
-                                ip,
-                                prefix: a.prefixlen,
-                            },
-                            source,
-                        ))
-                    });
+                // A link-local address wins over a lease listed beside it: it is the one the
+                // direct link uses, and reporting it keeps the planner from adding a second.
+                let inet = |link_local: bool| {
+                    entry.addr_info.iter().find_map(|a| {
+                        let ip: Ipv4Addr = a.local.parse().ok()?;
+                        (a.family == "inet" && ip_is_link_local(ip) == link_local)
+                            .then_some((ip, a.prefixlen))
+                    })
+                };
+                let address = inet(true).or_else(|| inet(false)).map(|(ip, prefix)| {
+                    let source = if ip_is_link_local(ip) {
+                        AddressSource::Automatic
+                    } else {
+                        AddressSource::Manual
+                    };
+                    (Address { ip, prefix }, source)
+                });
                 let carrier = entry.operstate == "UP";
                 let default_route = routes
                     .iter()
                     .any(|r| r.dev.as_deref() == Some(&entry.ifname));
-                // A wired NIC with a cable and nothing using it is a direct-link candidate. One
-                // that has an address, carries the default route or is connected through the
-                // network manager is on a LAN, and is left alone.
+                // A wired NIC with a cable that the network manager does not run is a direct-link
+                // candidate while it holds nothing but link-local addressing: no address and no
+                // default route (nothing has claimed it), or linkd's own link-local address, which
+                // it keeps whether or not a lease has since arrived beside it. A NIC whose only
+                // address is a lease, or that carries the default route without one of ours, is on
+                // a LAN and is left alone.
+                let link_local = address.is_some_and(|(a, _)| a.is_link_local());
+                let unclaimed = address.is_none() && !default_route;
                 let free = carrier
-                    && address.is_none()
-                    && !default_route
+                    && (link_local || unclaimed)
                     && !in_use(&entry.ifname)
                     && self.is_wired_ethernet(&entry.ifname);
                 Interface {
@@ -525,6 +529,7 @@ mod tests {
         forwarding: String,
         owned_routes: String,
         dirs: BTreeMap<String, String>,
+        nmcli_missing: bool,
     }
 
     impl Fake {
@@ -559,6 +564,9 @@ mod tests {
             match argv {
                 ["ip", "-j", "addr"] => Ok(self.ip_addr.clone()),
                 ["ip", "-j", "route", "show", "default"] => Ok(ROUTE.into()),
+                ["nmcli", "-t", "-f", "DEVICE,STATE", "device"] if self.nmcli_missing => {
+                    Err("nmcli: No such file or directory".into())
+                }
                 ["nmcli", "-t", "-f", "DEVICE,STATE", "device"] => Ok(self.nmcli.clone()),
                 ["test", "-d", path] => {
                     if self.dirs.contains_key(*path) {
@@ -927,6 +935,103 @@ mod tests {
             backend.system.events.is_empty(),
             "a capture reads: {:?}",
             backend.system.events
+        );
+    }
+
+    const LEASE: &str = r#"{"family":"inet","local":"198.51.100.20","prefixlen":24}"#;
+    const OWN: &str = r#"{"family":"inet","local":"169.254.3.9","prefixlen":16}"#;
+
+    fn inventory_of(fake: Fake) -> Inventory {
+        LinuxBackend::new(fake, "host").inventory().unwrap()
+    }
+
+    #[test]
+    fn a_free_nic_stays_a_direct_link_after_linkd_has_addressed_it() {
+        // The state after AssignLinkLocal and MarkUnmanaged: linkd's own address, no manager.
+        let inventory = inventory_of(plain_nic(OWN, "unmanaged", ""));
+        let nic = &inventory.interfaces[0];
+        assert_eq!(nic.medium, Some(Medium::DirectEthernet));
+        assert!(nic.address.is_some_and(|(a, _)| a.is_link_local()));
+        assert!(
+            link_core::plan(&inventory).actions.is_empty(),
+            "an addressed link needs nothing"
+        );
+    }
+
+    #[test]
+    fn a_nic_holding_linkds_address_and_a_lease_keeps_the_link_local_address_and_loses_nothing() {
+        // A lease arrived beside linkd's address. The backend reports the link-local address, so
+        // the planner neither adds a second one nor removes the first, and the cable keeps working.
+        let both = format!("{OWN},{LEASE}");
+        let inventory = inventory_of(plain_nic(&both, "unmanaged", ""));
+        let nic = &inventory.interfaces[0];
+        assert_eq!(nic.medium, Some(Medium::DirectEthernet));
+        assert_eq!(
+            nic.address.map(|(a, _)| a.ip),
+            Some(Ipv4Addr::new(169, 254, 3, 9))
+        );
+        assert!(link_core::plan(&inventory).actions.is_empty());
+        // The order the kernel lists them in does not matter.
+        let reversed = format!("{LEASE},{OWN}");
+        let inventory = inventory_of(plain_nic(&reversed, "unmanaged", ""));
+        assert_eq!(
+            inventory.interfaces[0].address.map(|(a, _)| a.ip),
+            Some(Ipv4Addr::new(169, 254, 3, 9))
+        );
+    }
+
+    #[test]
+    fn a_nic_that_a_lease_or_the_network_manager_owns_is_never_claimed() {
+        for (address, nm_state, why) in [
+            (LEASE, "unmanaged", "a lease and no link-local address"),
+            (
+                OWN,
+                "connected",
+                "the network manager runs it, whatever address it holds",
+            ),
+            (
+                OWN,
+                "connecting (getting IP configuration)",
+                "a connection is starting",
+            ),
+        ] {
+            let inventory = inventory_of(plain_nic(address, nm_state, ""));
+            assert_eq!(inventory.interfaces[0].medium, None, "{why}");
+            assert!(link_core::plan(&inventory).actions.is_empty(), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_network_manager_is_told_to_leave_the_nic_before_linkd_addresses_it() {
+        // NetworkManager removes addresses it did not configure when it activates a connection, so
+        // an address added first can be taken away mid-transfer.
+        let mut backend = LinuxBackend::new(plain_nic("", "disconnected", ""), "host");
+        reconcile(&mut backend).unwrap();
+        let events = &backend.system.events;
+        let unmanage = events
+            .iter()
+            .position(|e| e == "write /etc/NetworkManager/conf.d/90-linkd-enp3s0.conf")
+            .unwrap();
+        let address = events
+            .iter()
+            .position(|e| e.starts_with("ip addr add"))
+            .unwrap();
+        assert!(unmanage < address, "{events:?}");
+    }
+
+    #[test]
+    fn a_host_without_a_running_network_manager_has_nothing_it_manages() {
+        let mut fake = plain_nic("", "disconnected", "");
+        fake.nmcli_missing = true;
+        let inventory = inventory_of(fake);
+        let nic = &inventory.interfaces[0];
+        assert_eq!(nic.medium, Some(Medium::DirectEthernet));
+        assert!(!nic.manager_owned);
+        assert!(
+            link_core::plan(&inventory)
+                .actions
+                .iter()
+                .all(|a| !matches!(a, Action::MarkUnmanaged { .. }))
         );
     }
 }

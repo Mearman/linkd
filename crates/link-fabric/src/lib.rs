@@ -691,6 +691,62 @@ mod tests {
         );
     }
 
+    /// A neighbour is at the end of the cable, so a route to one of its own addresses, on one cable
+    /// or spread over several, leads through no one.
+    #[tokio::test]
+    async fn a_route_to_the_neighbour_itself_is_no_transit_route() {
+        use link_core::{NextHop, SpreadRoute};
+        let disc = LinkdUnderlayDiscovery::new();
+        let host = HostId([6u8; 32]);
+        let cable = Some(Medium::DirectEthernet);
+        let near = Ipv4Addr::new(169, 254, 5, 2);
+        let also_near = Ipv4Addr::new(169, 254, 6, 2);
+        let behind = Ipv4Addr::new(192, 0, 2, 9);
+        let route = |destination| RouteEntry {
+            destination,
+            via: near,
+            interface: "cable0".into(),
+        };
+        let spread = |destination| SpreadRoute {
+            destination,
+            hops: vec![
+                NextHop {
+                    via: near,
+                    interface: "cable0".into(),
+                },
+                NextHop {
+                    via: also_near,
+                    interface: "cable1".into(),
+                },
+            ],
+        };
+        for (routes, spread) in [
+            (vec![route(near), route(behind)], vec![]),
+            (
+                vec![],
+                vec![spread(near), spread(also_near), spread(behind)],
+            ),
+        ] {
+            disc.update_inventory(
+                host,
+                Inventory {
+                    interfaces: vec![interface("cable0", cable, Ipv4Addr::new(169, 254, 5, 1))],
+                    routes,
+                    spread,
+                    ..Inventory::default()
+                },
+            )
+            .await;
+            let paths = disc.discover_underlays(host).await.unwrap();
+            let transit: Vec<_> = paths[0]
+                .transit_routes
+                .iter()
+                .map(|r| (r.destination, r.via))
+                .collect();
+            assert_eq!(transit, [(behind, near)]);
+        }
+    }
+
     #[tokio::test]
     async fn transit_routes_belong_to_the_interface_they_leave_through() {
         let disc = LinkdUnderlayDiscovery::new();

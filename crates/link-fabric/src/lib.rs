@@ -45,6 +45,8 @@ struct HostState {
 }
 
 /// Endpoint-local `UnderlayDiscovery` engine backed by `link-core` physical link state.
+///
+/// Link events are stamped with [`BootTime::now`]. On Apple hosts that reads the slewed `CLOCK_MONOTONIC` until the hosting binary calls `fabric_schema::clock::register_clock_source`, which belongs to that binary because this crate forbids `unsafe` and cannot read `CLOCK_MONOTONIC_RAW` itself.
 #[derive(Debug, Default)]
 pub struct LinkdUnderlayDiscovery {
     hosts: Mutex<BTreeMap<HostId, HostState>>,

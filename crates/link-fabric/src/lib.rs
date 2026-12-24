@@ -622,6 +622,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spread_route_is_a_transit_route_of_every_cable_it_has_a_next_hop_on() {
+        use link_core::{NextHop, SpreadRoute};
+        let disc = LinkdUnderlayDiscovery::new();
+        let host = HostId([5u8; 32]);
+        let cable = Some(Medium::DirectEthernet);
+        disc.update_inventory(
+            host,
+            Inventory {
+                interfaces: vec![
+                    interface("cable0", cable, Ipv4Addr::new(169, 254, 5, 1)),
+                    interface("cable1", cable, Ipv4Addr::new(169, 254, 6, 1)),
+                    interface("cable2", cable, Ipv4Addr::new(169, 254, 7, 1)),
+                ],
+                spread: vec![SpreadRoute {
+                    destination: Ipv4Addr::new(192, 0, 2, 9),
+                    hops: vec![
+                        NextHop {
+                            via: Ipv4Addr::new(169, 254, 5, 2),
+                            interface: "cable0".into(),
+                        },
+                        NextHop {
+                            via: Ipv4Addr::new(169, 254, 6, 2),
+                            interface: "cable1".into(),
+                        },
+                    ],
+                }],
+                ..Inventory::default()
+            },
+        )
+        .await;
+        let paths = disc.discover_underlays(host).await.unwrap();
+        let hops = |i: usize| -> Vec<(Ipv4Addr, Ipv4Addr)> {
+            paths[i]
+                .transit_routes
+                .iter()
+                .map(|r| (r.destination, r.via))
+                .collect()
+        };
+        let destination = Ipv4Addr::new(192, 0, 2, 9);
+        assert_eq!(hops(0), [(destination, Ipv4Addr::new(169, 254, 5, 2))]);
+        assert_eq!(hops(1), [(destination, Ipv4Addr::new(169, 254, 6, 2))]);
+        assert!(
+            hops(2).is_empty(),
+            "a cable with no next hop carries nothing"
+        );
+    }
+
+    #[tokio::test]
     async fn transit_routes_belong_to_the_interface_they_leave_through() {
         let disc = LinkdUnderlayDiscovery::new();
         let host = HostId([4u8; 32]);

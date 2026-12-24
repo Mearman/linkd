@@ -8,7 +8,7 @@
 use crate::{Node, Send};
 use link_core::probe::{Health, Sample};
 use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
-use link_core::{Diagnosis, Inventory};
+use link_core::{Diagnosis, Inventory, Medium};
 use link_status::{InterfaceStatus, NeighbourStatus, Status};
 use std::collections::BTreeMap;
 
@@ -73,6 +73,8 @@ pub struct Daemon<B: Backend, P: Prober> {
     diagnoses: Vec<Diagnosis>,
     /// What the last tick read from the host.
     inventory: Inventory,
+    /// Whether an interface the backend reports as a shared LAN or Wi-Fi segment is joined.
+    lan_discovery: bool,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -86,7 +88,17 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             forwarding_owned: false,
             diagnoses: Vec::new(),
             inventory: Inventory::default(),
+            lan_discovery: false,
         }
+    }
+
+    /// Joins the LAN and Wi-Fi segments the backend reports, as a fallback behind every cable. Off
+    /// unless asked for, because it sends this machine's signed hellos onto networks that are not
+    /// a cable between two machines that trust each other.
+    #[must_use]
+    pub fn with_lan_discovery(mut self, enabled: bool) -> Self {
+        self.lan_discovery = enabled;
+        self
     }
 
     /// What the last tick found wrong and could not fix.
@@ -152,7 +164,12 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         let links: Vec<_> = inventory
             .interfaces
             .iter()
-            .filter(|i| i.medium.is_some() && i.carrier)
+            .filter(|i| i.carrier)
+            .filter(|i| match i.medium {
+                Some(Medium::Lan) => self.lan_discovery,
+                Some(_) => true,
+                None => false,
+            })
             .collect();
         let gone: Vec<String> = self
             .node
@@ -167,6 +184,8 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         }
         for interface in links {
             self.node.add_interface(interface.name.clone());
+            self.node
+                .set_lan(&interface.name, interface.medium == Some(Medium::Lan));
             match interface.address {
                 Some((address, _)) => self.node.set_address(interface.name.clone(), address.ip),
                 None => self.node.clear_address(&interface.name),
@@ -506,6 +525,57 @@ pub(crate) mod tests {
             speed_mbps: Some(10_000),
             manager_owned: false,
         }
+    }
+
+    fn wifi() -> Interface {
+        Interface {
+            name: "wlan0".into(),
+            medium: Some(Medium::Lan),
+            carrier: true,
+            address: Some((
+                Address {
+                    ip: Ipv4Addr::new(192, 0, 2, 7),
+                    prefix: 24,
+                },
+                AddressSource::Automatic,
+            )),
+            default_route: true,
+            speed_mbps: None,
+            manager_owned: false,
+        }
+    }
+
+    #[test]
+    fn a_lan_is_left_alone_unless_discovery_is_turned_on() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        d.backend.inventory.interfaces.push(wifi());
+        assert_eq!(hellos_on(&d.tick().unwrap(), "wlan0"), 0);
+        assert_eq!(d.node().interfaces(), ["bridge0"]);
+    }
+
+    #[test]
+    fn a_lan_is_joined_with_its_own_address_and_the_lan_cost_when_discovery_is_on() {
+        let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]).with_lan_discovery(true);
+        d.backend.inventory.interfaces.push(wifi());
+        assert_eq!(hellos_on(&d.tick().unwrap(), "wlan0"), 1);
+        let hello = Hello {
+            machine: "B".into(),
+            seq: 1,
+            address: Some(Ipv4Addr::new(192, 0, 2, 8)),
+        };
+        d.receive("wlan0", &seal(&Message::Hello(hello), &key(2)));
+        d.tick().unwrap();
+        let link = d
+            .node()
+            .links()
+            .into_iter()
+            .find(|(interface, ..)| interface == "wlan0")
+            .unwrap();
+        assert!(link.3 >= link_core::probe::LAN_COST, "cost {}", link.3);
+        assert!(
+            !d.status(&[]).neighbours.is_empty(),
+            "the LAN neighbour is in the published status"
+        );
     }
 
     fn hellos_on(sends: &[Send], interface: &str) -> usize {

@@ -55,6 +55,11 @@ pub struct Config {
     /// Interfaces to treat as direct links whatever the backend makes of them.
     #[serde(default)]
     pub links: Vec<LinkConfig>,
+    /// Whether to find peers on the LAN and Wi-Fi segments this host is on, as a fallback behind
+    /// every cable. Off by default: it sends signed hellos onto networks that are not a cable
+    /// between machines that trust each other.
+    #[serde(default)]
+    pub lan_discovery: bool,
 }
 
 fn default_status_file() -> String {
@@ -142,6 +147,14 @@ mod tests {
         assert_eq!(default.status_file, link_status::DEFAULT_PATH);
         let named = Config::parse(&format!(r#"{{{base},"status_file":"/s.json"}}"#)).unwrap();
         assert_eq!(named.status_file, "/s.json");
+    }
+
+    #[test]
+    fn lan_discovery_is_off_unless_the_config_turns_it_on() {
+        let base = r#""machine":"A","signing_key_file":"/k","peers":[],"tick_ms":1"#;
+        assert!(!Config::parse(&format!("{{{base}}}")).unwrap().lan_discovery);
+        let on = Config::parse(&format!(r#"{{{base},"lan_discovery":true}}"#)).unwrap();
+        assert!(on.lan_discovery);
     }
 
     #[test]

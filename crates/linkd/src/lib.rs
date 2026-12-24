@@ -4,6 +4,7 @@
 //! it owns no sockets or clocks, so whole networks of nodes are simulated in-process.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use link_core::probe::LAN_COST;
 use link_core::routing::{DirectLink, Routing, routes};
 use link_core::{DesiredRouting, RouteEntry};
 use link_proto::{Advert, Hello, LinkAdvert, Message, Reject, Verifier, seal};
@@ -37,6 +38,8 @@ pub struct Node {
     verifier: Verifier,
     seq: u64,
     interfaces: Vec<String>,
+    /// The interfaces that are a shared LAN or Wi-Fi segment, not a cable.
+    lan: BTreeSet<String>,
     /// Peers heard directly, with the interface each was heard on.
     direct: BTreeMap<(String, String), Neighbour>,
     /// This machine's own address on each interface that has one.
@@ -68,6 +71,7 @@ impl Node {
             verifier,
             seq: 0,
             interfaces: Vec::new(),
+            lan: BTreeSet::new(),
             direct: BTreeMap::new(),
             addresses: BTreeMap::new(),
             adverts: BTreeMap::new(),
@@ -94,6 +98,26 @@ impl Node {
         }
     }
 
+    /// Marks an interface as a shared LAN or Wi-Fi segment, or as a cable again. Links over a LAN
+    /// carry [`LAN_COST`] on top of their measured cost, so a cabled path always beats them, and
+    /// the LAN address is kept out of the adverts: it is reachable on the LAN already, and a peer
+    /// that routed it through a cable would pull ordinary LAN traffic onto it.
+    pub fn set_lan(&mut self, interface: &str, lan: bool) {
+        if lan {
+            self.lan.insert(interface.to_owned());
+        } else {
+            self.lan.remove(interface);
+        }
+    }
+
+    fn penalty(&self, interface: &str) -> u32 {
+        if self.lan.contains(interface) {
+            LAN_COST
+        } else {
+            0
+        }
+    }
+
     /// The interfaces this node sends hellos on.
     pub fn interfaces(&self) -> &[String] {
         &self.interfaces
@@ -104,6 +128,7 @@ impl Node {
     pub fn drop_interface(&mut self, name: &str) -> Vec<Send> {
         let before = self.interfaces.len();
         self.interfaces.retain(|i| i != name);
+        self.lan.remove(name);
         self.addresses.remove(name);
         let had_peers = self.direct.keys().any(|(i, _)| i == name);
         if before == self.interfaces.len() && !had_peers {
@@ -135,6 +160,7 @@ impl Node {
     /// Records a measured state for a direct link and, when it changed, floods the new link-state.
     /// Returns nothing to send when the state is unchanged or the peer is not a neighbour.
     pub fn set_link(&mut self, interface: &str, peer: &str, up: bool, cost: u32) -> Vec<Send> {
+        let cost = cost + self.penalty(interface);
         let Some(neighbour) = self
             .direct
             .get_mut(&(interface.to_owned(), peer.to_owned()))
@@ -212,7 +238,12 @@ impl Node {
             machine: self.machine.clone(),
             seq: self.next_seq(),
             links,
-            addresses: self.addresses.values().copied().collect(),
+            addresses: self
+                .addresses
+                .iter()
+                .filter(|(interface, _)| !self.lan.contains(*interface))
+                .map(|(_, address)| *address)
+                .collect(),
         };
         let bytes = seal(&Message::Advert(advert.clone()), &self.key);
         self.adverts.insert(self.machine.clone(), bytes.clone());
@@ -266,11 +297,12 @@ impl Node {
                 return Vec::new();
             }
             None => {
+                let cost = DEFAULT_COST + self.penalty(interface);
                 self.direct.insert(
                     key,
                     Neighbour {
                         up: true,
-                        cost: DEFAULT_COST,
+                        cost,
                         address: hello.address,
                         silent: 0,
                     },

@@ -21,6 +21,12 @@ fn address(machine: &str, segment: usize) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::new(169, 254, machine_index, u8::try_from(segment).unwrap() + 1)
 }
 
+/// A machine's address on a LAN segment, from the documentation range.
+fn lan_address(machine: &str) -> std::net::Ipv4Addr {
+    let machine_index = machine.bytes().next().unwrap_or(b'A') - b'A' + 1;
+    std::net::Ipv4Addr::new(192, 0, 2, machine_index)
+}
+
 fn key(machine: &str) -> SigningKey {
     let mut seed = [0u8; 32];
     for (i, b) in machine.bytes().enumerate() {
@@ -56,6 +62,22 @@ impl Net {
             let node = self.nodes.get_mut(*machine).unwrap();
             node.add_interface(interface.clone());
             node.set_address(interface.clone(), address(machine, index));
+            endpoints.push((machine.to_string(), interface));
+        }
+        self.segments.push(endpoints);
+        index
+    }
+
+    /// Joins the machines on a shared LAN segment: each end is a LAN interface with a LAN address.
+    fn connect_lan(&mut self, machines: &[&str]) -> usize {
+        let index = self.segments.len();
+        let mut endpoints = Vec::new();
+        for machine in machines {
+            let interface = format!("if{index}");
+            let node = self.nodes.get_mut(*machine).unwrap();
+            node.add_interface(interface.clone());
+            node.set_lan(&interface, true);
+            node.set_address(interface.clone(), lan_address(machine));
             endpoints.push((machine.to_string(), interface));
         }
         self.segments.push(endpoints);
@@ -483,4 +505,114 @@ fn a_machine_does_not_become_its_own_neighbour_when_multicast_loops_its_hello_ba
     }
     assert!(node.neighbours().is_empty());
     assert!(node.links().is_empty());
+}
+
+/// A and B cabled, B and C cabled, and all three on one LAN.
+fn cabled_line_on_a_lan() -> Net {
+    let mut net = Net::new(&["A", "B", "C"]);
+    net.connect(&["A", "B"]);
+    net.connect(&["B", "C"]);
+    net.connect_lan(&["A", "B", "C"]);
+    net.start();
+    net
+}
+
+#[test]
+fn a_cable_path_is_preferred_to_a_lan_between_the_same_machines() {
+    let net = cabled_line_on_a_lan();
+    let a = net.nodes["A"].desired_routing();
+    let to_c: Vec<_> = a
+        .routes
+        .iter()
+        .filter(|r| r.destination == address("C", 1))
+        .collect();
+    assert_eq!(to_c.len(), 1);
+    assert_eq!(
+        to_c[0].via,
+        address("B", 0),
+        "through B's cable, not over the LAN"
+    );
+    assert_eq!(to_c[0].interface, "if0");
+    assert!(
+        net.nodes["B"].desired_routing().forwarding,
+        "B relays for A and C"
+    );
+}
+
+#[test]
+fn a_lan_carries_the_pair_once_the_cable_between_them_is_gone() {
+    let mut net = cabled_line_on_a_lan();
+    net.unplug(0);
+    let a = net.nodes["A"].desired_routing();
+    let to_c: Vec<_> = a
+        .routes
+        .iter()
+        .filter(|r| r.destination == address("C", 1))
+        .collect();
+    assert_eq!(to_c.len(), 1, "C's cable address is still reachable from A");
+    assert_eq!(
+        to_c[0].via,
+        lan_address("C"),
+        "over the LAN, through C's own address"
+    );
+    assert_eq!(to_c[0].interface, "if2");
+    assert!(
+        !a.forwarding,
+        "a direct hop over the LAN makes no one a relay"
+    );
+}
+
+#[test]
+fn a_lan_address_is_never_a_route_destination() {
+    let net = cabled_line_on_a_lan();
+    for (name, node) in &net.nodes {
+        for route in node.desired_routing().routes {
+            assert_ne!(
+                route.destination.octets()[..3],
+                [192, 0, 2],
+                "{name} would route LAN traffic over a cable"
+            );
+        }
+    }
+    assert!(
+        advert_of(&net, "A")
+            .addresses
+            .iter()
+            .all(|a| *a != lan_address("A")),
+        "the LAN address stays out of the advert"
+    );
+}
+
+#[test]
+fn a_new_lan_peer_is_advertised_at_the_lan_cost_from_its_first_advert() {
+    let mut a = Node::new("A", key("A"), [("B".to_owned(), key("B").verifying_key())]);
+    a.add_interface("if0");
+    a.set_lan("if0", true);
+    let mut b = Node::new("B", key("B"), []);
+    b.add_interface("if0");
+    for send in b.hellos() {
+        a.receive("if0", &send.bytes);
+    }
+    let links = a.links();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].3, DEFAULT_COST + link_core::probe::LAN_COST);
+    let first = a.decoded["A"].clone();
+    assert_eq!(
+        first.links[0].cost,
+        DEFAULT_COST + link_core::probe::LAN_COST
+    );
+}
+
+#[test]
+fn a_measured_cost_over_a_lan_keeps_the_lan_penalty() {
+    let mut a = Node::new("A", key("A"), [("B".to_owned(), key("B").verifying_key())]);
+    a.add_interface("if0");
+    a.set_lan("if0", true);
+    let mut b = Node::new("B", key("B"), []);
+    b.add_interface("if0");
+    for send in b.hellos() {
+        a.receive("if0", &send.bytes);
+    }
+    a.set_link("if0", "B", true, 4);
+    assert_eq!(a.links()[0].3, 4 + link_core::probe::LAN_COST);
 }

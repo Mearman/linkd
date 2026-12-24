@@ -98,7 +98,8 @@ fn start() -> Result<(), String> {
 
     let backend = Declared::new(backend, config.links.clone());
     let transport = UdpTransport::open(HostIndex(Host)).map_err(|e| format!("transport: {e}"))?;
-    let daemon = Daemon::new(node, backend, CarrierProber::default());
+    let daemon = Daemon::new(node, backend, CarrierProber::default())
+        .with_lan_discovery(config.lan_discovery);
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);
     let mut reported = Vec::new();
     let mut published = None;

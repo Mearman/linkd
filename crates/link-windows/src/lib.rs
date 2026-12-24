@@ -30,7 +30,7 @@ fn powershell(script: &str) -> Vec<String> {
 const QUERY_ADAPTERS: &str = "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType";
 const QUERY_ADDRESSES: &str = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin";
 const QUERY_DEFAULT_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
-const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.NextHop -like '169.254.*' } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
+const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and ($_.NextHop -like '169.254.*' -or $_.DestinationPrefix -like '169.254.*') } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
 const QUERY_IP_INTERFACES: &str =
     "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding";
 
@@ -95,6 +95,19 @@ fn medium(description: &str) -> Option<Medium> {
     } else {
         None
     }
+}
+
+/// Whether the interface is a link linkd forwards between: a cable, not a shared LAN or Wi-Fi
+/// segment, which a relay does not forward onto.
+fn is_cabled(interface: &Interface) -> bool {
+    interface.medium.is_some_and(|m| m != Medium::Lan)
+}
+
+/// Whether an adapter is a Wi-Fi one. HYPOTHESIS, not captured: `Native 802.11` is the
+/// `PhysicalMediaType` Windows prints for a wireless adapter; `physical-media-type.txt` in a
+/// capture is what confirms it on a real host.
+fn is_wifi(adapter: &Adapter) -> bool {
+    adapter.physical_media == "Native 802.11"
 }
 
 /// Whether an adapter is a physical wired Ethernet one: 802.3 media, and not a virtual, VPN, tunnel
@@ -246,8 +259,15 @@ impl<S: System> Backend for WindowsBackend<S> {
                     && !default_route
                     && is_wired_ethernet(a)
                     && address.is_none_or(|(a, _)| a.is_link_local());
+                // A physical wired or wireless adapter with a routable address is a LAN or Wi-Fi
+                // segment, offered only as a fallback behind every cable.
+                let lan = carrier
+                    && address.is_some_and(|(a, _)| !a.is_link_local())
+                    && (is_wired_ethernet(a) || is_wifi(a));
                 Interface {
-                    medium: medium(&a.description).or(free.then_some(Medium::DirectEthernet)),
+                    medium: medium(&a.description)
+                        .or(free.then_some(Medium::DirectEthernet))
+                        .or(lan.then_some(Medium::Lan)),
                     carrier,
                     address,
                     default_route,
@@ -276,7 +296,7 @@ impl<S: System> Backend for WindowsBackend<S> {
         let link_indexes: Vec<u32> = adapters
             .iter()
             .zip(&interfaces)
-            .filter(|(_, interface)| interface.medium.is_some())
+            .filter(|(_, interface)| is_cabled(interface))
             .map(|(a, _)| a.index)
             .collect();
         let forwarding = !link_indexes.is_empty()
@@ -343,7 +363,7 @@ impl<S: System> Backend for WindowsBackend<S> {
                     .inventory()?
                     .interfaces
                     .iter()
-                    .filter(|i| i.medium.is_some())
+                    .filter(|i| is_cabled(i))
                     .map(|i| quoted(&i.name))
                     .collect::<Result<Vec<_>, _>>()?;
                 if aliases.is_empty() {
@@ -486,7 +506,11 @@ mod tests {
         assert_eq!(by("Ethernet 3").speed_mbps, Some(40_000));
         assert_eq!(by("Ethernet 4").medium, Some(Medium::UsbNcm));
         assert_eq!(by("Ethernet 4").speed_mbps, Some(480));
-        assert_eq!(by("Ethernet").medium, None);
+        assert_eq!(
+            by("Ethernet").medium,
+            Some(Medium::Lan),
+            "a physical adapter with a lease and the default route is a LAN"
+        );
         assert!(by("Ethernet").default_route);
         assert_eq!(inv.routes.len(), 1);
         assert!(!inv.forwarding);
@@ -592,9 +616,13 @@ mod tests {
     }
 
     #[test]
-    fn an_addressed_or_virtual_wired_adapter_is_left_alone() {
+    fn an_addressed_wired_adapter_is_a_lan_and_a_virtual_one_is_left_alone() {
         let nic = "Realtek PCIe GbE Family Controller";
-        assert_eq!(medium_of_extra(with_extra_adapter(nic, REAL_ADDRESS)), None);
+        assert_eq!(
+            medium_of_extra(with_extra_adapter(nic, REAL_ADDRESS)),
+            Some(Medium::Lan),
+            "a real address means a LAN, never a link linkd addresses"
+        );
         for virtual_nic in [
             "Hyper-V Virtual Ethernet Adapter",
             "TAP-Windows Adapter V9",
@@ -605,7 +633,38 @@ mod tests {
                 None,
                 "{virtual_nic}"
             );
+            assert_eq!(
+                medium_of_extra(with_extra_adapter(virtual_nic, REAL_ADDRESS)),
+                None,
+                "{virtual_nic} with an address"
+            );
         }
+    }
+
+    #[test]
+    fn a_wifi_adapter_with_a_real_address_is_a_lan_and_without_one_is_nothing() {
+        let wifi = |address: &str| {
+            let mut fake = with_extra_adapter("Intel Wi-Fi 6 AX201", address);
+            fake.adapters_extra = fake.adapters_extra.replace("802.3", "Native 802.11");
+            fake
+        };
+        assert_eq!(medium_of_extra(wifi(REAL_ADDRESS)), Some(Medium::Lan));
+        assert_eq!(medium_of_extra(wifi("")), None);
+    }
+
+    #[test]
+    fn a_lan_adapter_does_not_count_towards_forwarding_and_needs_no_actions() {
+        let nic = "Realtek PCIe GbE Family Controller";
+        let mut fake = with_extra_adapter(nic, REAL_ADDRESS);
+        fake.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Enabled"},{"InterfaceIndex":20,"Forwarding":"Disabled"}]"#.into();
+        let inv = WindowsBackend::new(fake).inventory().unwrap();
+        assert!(inv.forwarding, "only the cabled adapters decide it");
+    }
+
+    #[test]
+    fn the_owned_route_query_takes_a_route_over_a_lan_gateway_to_a_link_local_destination() {
+        assert!(QUERY_OWNED_ROUTES.contains("$_.DestinationPrefix -like '169.254.*'"));
+        assert!(QUERY_OWNED_ROUTES.contains("$_.NextHop -like '169.254.*'"));
     }
 
     #[test]

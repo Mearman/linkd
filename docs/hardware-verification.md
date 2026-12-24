@@ -86,3 +86,15 @@ linkctl capture approved
 ```
 
 Expect one notification naming the accessory and the step while the prompt waits, and none after approval. `diff -r before waiting` and `diff -r waiting approved` show what the USB bus, `ioreg` and the unified log print in each state (`usb-profile.json`, `ioreg-usb`, `usb-log`); that difference is what replaces the synthetic fixtures behind the detector. `linkctl notify uninstall` removes the agent afterwards.
+
+## Peers on a LAN or Wi-Fi
+
+On two hosts with `"lan_discovery": true` in their configs and on the same Wi-Fi network or switch, with no cable between them, on each operating system:
+
+```sh
+linkctl capture lan
+sudo linkd /path/to/config.json
+```
+
+Each host's status file should list the other as a neighbour on the LAN or Wi-Fi interface, with a cost above one million. Then cable the two hosts and check that the cabled interface appears with a low cost and the route to the peer's cable address goes over the cable, and unplug it to check that the route returns to the LAN. `lan/` holds the inputs each backend read; for Windows, `physical-media-type.txt` shows whether the Wi-Fi adapter prints `Native 802.11`, which the backend assumes.
+

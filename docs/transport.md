@@ -2,6 +2,14 @@
 
 `linkd::runtime::Transport` moves signed frames in and out of named interfaces. `linkd::udp::UdpTransport` is the real one: IPv6 link-local multicast, one shared socket, and each received frame attributed to the interface named by the scope id of its source address, which `std` returns, so no `unsafe` and no per-interface binding is used. Interface indexes come from sysfs on Linux and from the `scopeid` on the inet6 line of `ifconfig` on macOS.
 
+## LAN and Wi-Fi segments
+
+With `lan_discovery` set in the configuration, the daemon also joins the LAN and Wi-Fi interfaces its backend reports (a physical wired or wireless interface with a routable IPv4 address) and discovers peers on them with the same signed multicast hellos, so no separate discovery protocol is needed. It is off by default because it sends the machine's hellos onto networks that are not a cable between machines that trust each other.
+
+A link over a LAN costs `LAN_COST` (`link-core::probe`) more than its measured cost, which is more than any cabled path, so a LAN is only the fallback: a cable path between two machines always beats a LAN between them, and the route computation treats a pair joined only by a LAN as needing a route to the peer's other addresses, through the peer's own LAN address. The LAN address stays out of the adverts, so no peer routes ordinary LAN traffic over a cable. Only physical interfaces count: a bridge, a virtual Ethernet pair, a VPN or a container network is never a LAN, and a NIC that holds linkd's link-local address beside a lease stays a direct link.
+
+Not covered: discovery where multicast is blocked (some Wi-Fi access points), which would need a configured peer address and an IPv4 socket, and an older relay that predates this, which treats a LAN pair as directly linked and stops forwarding for it. Whether two real hosts find each other on a real LAN or Wi-Fi is a hardware check (`docs/hardware-verification.md`).
+
 ## What is tested
 
 The index parsers, including the real `ifconfig` format, and the attribution rules, on loopback without leaving the host. The runtime loop above it is tested with an in-memory cable.

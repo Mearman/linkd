@@ -337,6 +337,18 @@ impl UnderlayDiscovery for LinkdUnderlayDiscovery {
                         destination: r.destination,
                         via: r.via,
                     })
+                    // A spread route leaves through every cable it has a next hop on, so each
+                    // of those underlays carries it.
+                    .chain(state.inventory.spread.iter().flat_map(|route| {
+                        route
+                            .hops
+                            .iter()
+                            .filter(|hop| hop.interface == iface.name)
+                            .map(|hop| TransitRoute {
+                                destination: route.destination,
+                                via: hop.via,
+                            })
+                    }))
                     .collect(),
             });
         }

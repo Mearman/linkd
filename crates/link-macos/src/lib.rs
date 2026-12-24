@@ -185,6 +185,21 @@ impl<S: System> MacBackend<S> {
         self.system.run(argv).map_err(BackendError)
     }
 
+    /// The Mac network functions on the USB bus when no USB hardware port exists for them. The bus
+    /// is read only then, since a USB port means a function that can be used is not blocked.
+    fn blocked_accessories(&mut self, ports: &str) -> Result<Vec<String>, BackendError> {
+        let usb_ports = ports
+            .lines()
+            .filter(|l| l.starts_with("Hardware Port: ") && l.contains("USB"))
+            .count();
+        if usb_ports > 0 {
+            return Ok(Vec::new());
+        }
+        let usb = serde_json::from_str(&self.run(USB_PROFILE)?)
+            .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
+        Ok(mac_usb_functions(&usb))
+    }
+
     /// Records the change before it is made, so a crash after the change can still be reverted.
     fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
         journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
@@ -207,27 +222,21 @@ impl<S: System> Backend for MacBackend<S> {
             .into_iter()
             .filter(|(port, _)| is_wired_ethernet_port(port))
             .collect();
+        // A Mac network function that the USB bus lists but that has produced no hardware port is
+        // attached yet unusable, which is what an accessory waiting for approval looks like. That
+        // is exactly when there is no bridge and no adapter, so it is read before the early return.
+        let blocked_accessories = self.blocked_accessories(&ports)?;
         if bridge.is_none() && candidates.is_empty() {
-            return Ok(Inventory::default());
+            return Ok(Inventory {
+                blocked_accessories,
+                ..Inventory::default()
+            });
         }
         let route = self.run(DEFAULT_ROUTE)?;
         let default_interface = route
             .lines()
             .find_map(|l| l.trim().strip_prefix("interface: "))
             .map(str::to_owned);
-        // A Mac network function that the USB bus lists but that has produced no hardware port is
-        // attached yet unusable, which is what an accessory waiting for approval looks like.
-        let usb = serde_json::from_str(&self.run(USB_PROFILE)?)
-            .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
-        let usb_ports = ports
-            .lines()
-            .filter(|l| l.starts_with("Hardware Port: ") && l.contains("USB"))
-            .count();
-        let blocked_accessories = if usb_ports == 0 {
-            mac_usb_functions(&usb)
-        } else {
-            Vec::new()
-        };
         let forwarding = self.run(SYSCTL_FORWARD)?.trim() == "1";
         let routes = owned_routes(&self.run(NETSTAT_ROUTES)?);
         let mut interfaces = Vec::new();
@@ -553,8 +562,11 @@ mod tests {
             fn write(&mut self, _: &str, _: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn run(&mut self, _: &[&str]) -> Result<String, String> {
-                Ok("Hardware Port: Wi-Fi\nDevice: en0\n".into())
+            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+                match argv {
+                    ["system_profiler", "SPUSBDataType", "-json"] => Ok(USB_EMPTY.into()),
+                    _ => Ok("Hardware Port: Wi-Fi\nDevice: en0\n".into()),
+                }
             }
         }
         let inv = MacBackend::new(NoBridge).inventory().unwrap();
@@ -628,6 +640,61 @@ mod tests {
                 .blocked_accessories
                 .is_empty()
         );
+    }
+
+    /// A host whose hardware ports include a USB LAN adapter.
+    struct WithUsbPortOnly(Fake);
+    impl System for WithUsbPortOnly {
+        fn read(&self, p: &str) -> Option<String> {
+            self.0.read(p)
+        }
+        fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+            self.0.write(p, c)
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            if argv == ["networksetup", "-listallhardwareports"] {
+                return Ok(format!(
+                    "Hardware Port: USB 10/100/1000 LAN\nDevice: en9\n\n{PORTS}"
+                ));
+            }
+            self.0.run(argv)
+        }
+    }
+
+    #[test]
+    fn a_blocked_accessory_is_reported_on_a_mac_with_no_ethernet_or_bridge_port() {
+        struct WifiOnly(Fake);
+        impl System for WifiOnly {
+            fn read(&self, p: &str) -> Option<String> {
+                self.0.read(p)
+            }
+            fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
+                self.0.write(p, c)
+            }
+            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+                if argv == ["networksetup", "-listallhardwareports"] {
+                    return Ok("Hardware Port: Wi-Fi\nDevice: en0\n".to_owned());
+                }
+                self.0.run(argv)
+            }
+        }
+        let mut fake = Fake::manual();
+        fake.usb = USB_WITH_MAC.into();
+        let inv = MacBackend::new(WifiOnly(fake)).inventory().unwrap();
+        assert!(inv.interfaces.is_empty());
+        assert_eq!(
+            inv.blocked_accessories,
+            vec!["Mac".to_owned()],
+            "a blocked accessory is exactly the case where no port was created for it"
+        );
+    }
+
+    #[test]
+    fn the_usb_bus_is_read_only_when_no_usb_port_could_explain_the_function() {
+        let mut fake = Fake::manual();
+        fake.usb = "not json".into();
+        let mut backend = MacBackend::new(WithUsbPortOnly(fake));
+        assert!(backend.inventory().unwrap().blocked_accessories.is_empty());
     }
 
     #[test]

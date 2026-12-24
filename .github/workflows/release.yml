@@ -1,8 +1,9 @@
 name: release
 
 # Every push to main is a release candidate. The version comes from the conventional commits since
-# the last v* tag (`xtask next-version`); a push with nothing to release stops after the first
-# job. A release is created, and its tag with it, only after every platform has built.
+# the last v* tag (`xtask next-version`), worked out only after every check in ci.yml has passed
+# for this commit; a push with nothing to release stops there. A release is created, and its tag
+# with it, only after every platform has built.
 on:
   push:
     branches: [main]
@@ -16,7 +17,13 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   version:
+    needs: checks
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.next.outputs.version }}

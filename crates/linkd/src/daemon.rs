@@ -6,6 +6,7 @@
 //! fakes.
 
 use crate::{Node, Send};
+use link_core::bundle::{self, Decision, Measurement};
 use link_core::probe::{Health, Sample};
 use link_core::reconcile::{Backend, BackendError, reconcile, reconcile_routing_with_ownership};
 use link_core::{Diagnosis, Inventory, Medium};
@@ -75,6 +76,8 @@ pub struct Daemon<B: Backend, P: Prober> {
     inventory: Inventory,
     /// Whether an interface the backend reports as a shared LAN or Wi-Fi segment is joined.
     lan_discovery: bool,
+    /// What each peer's parallel cables were measured to carry, by machine name.
+    measurements: BTreeMap<String, Measurement>,
 }
 
 impl<B: Backend, P: Prober> Daemon<B, P> {
@@ -89,7 +92,18 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             diagnoses: Vec::new(),
             inventory: Inventory::default(),
             lan_discovery: false,
+            measurements: BTreeMap::new(),
         }
+    }
+
+    /// Spreads traffic relayed through a peer over every cable to it, for each peer whose
+    /// measurement shows its cables carry more together than one alone. A peer with no
+    /// measurement, or whose measurement shows no gain, keeps one path, and a host whose backend
+    /// cannot spread never spreads.
+    #[must_use]
+    pub fn with_measurements(mut self, measurements: BTreeMap<String, Measurement>) -> Self {
+        self.measurements = measurements;
+        self
     }
 
     /// Joins the LAN and Wi-Fi segments the backend reports, as a fallback behind every cable. Off
@@ -213,6 +227,13 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         if self.ticks.is_multiple_of(REFRESH_TICKS) {
             out.extend(self.node.advertise());
         }
+        let can_spread = self.backend.can_spread();
+        for (peer, measurement) in &self.measurements {
+            self.node.set_spread(
+                peer,
+                can_spread && bundle::decide(measurement) == Decision::Spread,
+            );
+        }
         let outcome = reconcile_routing_with_ownership(
             &mut self.backend,
             &self.node.desired_routing(),
@@ -248,6 +269,7 @@ pub(crate) mod tests {
     pub(crate) struct Host {
         pub(crate) inventory: Inventory,
         pub(crate) applied: Vec<Action>,
+        pub(crate) can_spread: bool,
     }
 
     impl Backend for Host {
@@ -259,6 +281,8 @@ pub(crate) mod tests {
                 Action::SetForwarding { enabled } => self.inventory.forwarding = *enabled,
                 Action::AddRoute(r) => self.inventory.routes.push(r.clone()),
                 Action::RemoveRoute(r) => self.inventory.routes.retain(|x| x != r),
+                Action::AddSpreadRoute(r) => self.inventory.spread.push(r.clone()),
+                Action::RemoveSpreadRoute(r) => self.inventory.spread.retain(|x| x != r),
                 _ => {}
             }
             self.applied.push(action.clone());
@@ -266,6 +290,9 @@ pub(crate) mod tests {
                 action: action.clone(),
                 steps: Vec::new(),
             })
+        }
+        fn can_spread(&self) -> bool {
+            self.can_spread
         }
     }
 
@@ -302,6 +329,7 @@ pub(crate) mod tests {
                 ..Inventory::default()
             },
             applied: Vec::new(),
+            can_spread: false,
         }
     }
 
@@ -580,6 +608,104 @@ pub(crate) mod tests {
 
     fn hellos_on(sends: &[Send], interface: &str) -> usize {
         sends.iter().filter(|s| s.interface == interface).count()
+    }
+
+    /// A reaches C only through B, over two cables to B: the second cable is `enx1`.
+    fn spread_daemon(can_spread: bool, measurement: Option<Measurement>) -> Daemon<Host, Script> {
+        let mut daemon = daemon(vec![Sample::Reached { mbps: 10_000 }]);
+        daemon.backend.can_spread = can_spread;
+        daemon.backend.inventory.interfaces.push(second_link());
+        if let Some(measurement) = measurement {
+            daemon = daemon.with_measurements(BTreeMap::from([("B".to_owned(), measurement)]));
+        }
+        daemon.tick().unwrap();
+        daemon.receive("bridge0", &hello_from_b(1));
+        let second = seal(
+            &Message::Hello(Hello {
+                machine: "B".into(),
+                seq: 2,
+                address: Some(Ipv4Addr::new(169, 254, 7, 2)),
+            }),
+            &key(2),
+        );
+        daemon.receive("enx1", &second);
+        daemon.tick().unwrap();
+        daemon.receive(
+            "bridge0",
+            &advert("B", 2, 3, &["A", "C"], Ipv4Addr::new(169, 254, 1, 2)),
+        );
+        daemon.receive(
+            "bridge0",
+            &advert("C", 3, 1, &["B"], Ipv4Addr::new(169, 254, 2, 9)),
+        );
+        daemon.tick().unwrap();
+        daemon
+    }
+
+    fn gain() -> Measurement {
+        Measurement {
+            alone: vec![10_000, 10_000],
+            together: 19_000,
+        }
+    }
+
+    #[test]
+    fn cables_that_measured_a_gain_carry_the_relayed_traffic_as_one_spread_route() {
+        let mut d = spread_daemon(true, Some(gain()));
+        let spread = &d.backend.inventory.spread;
+        assert_eq!(spread.len(), 1);
+        assert_eq!(spread[0].destination, Ipv4Addr::new(169, 254, 2, 9));
+        assert_eq!(
+            spread[0]
+                .hops
+                .iter()
+                .map(|h| h.interface.as_str())
+                .collect::<Vec<_>>(),
+            ["bridge0", "enx1"]
+        );
+        assert!(d.backend.inventory.routes.is_empty());
+        let before = d.backend.applied.len();
+        d.tick().unwrap();
+        assert_eq!(
+            d.backend.applied.len(),
+            before,
+            "the next tick changes nothing"
+        );
+    }
+
+    #[test]
+    fn cables_that_measured_no_gain_keep_one_path() {
+        let flat = Measurement {
+            alone: vec![10_000, 10_000],
+            together: 10_500,
+        };
+        let d = spread_daemon(true, Some(flat));
+        assert!(d.backend.inventory.spread.is_empty());
+        assert_eq!(d.backend.inventory.routes.len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_spread_without_a_measurement_or_on_a_host_that_cannot() {
+        assert!(
+            spread_daemon(true, None)
+                .backend
+                .inventory
+                .spread
+                .is_empty()
+        );
+        let d = spread_daemon(false, Some(gain()));
+        assert!(d.backend.inventory.spread.is_empty());
+        assert_eq!(d.backend.inventory.routes.len(), 1);
+    }
+
+    #[test]
+    fn a_spread_route_gives_way_to_a_single_route_when_a_cable_is_lost() {
+        let mut d = spread_daemon(true, Some(gain()));
+        d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
+        d.tick().unwrap();
+        assert!(d.backend.inventory.spread.is_empty());
+        assert_eq!(d.backend.inventory.routes.len(), 1);
+        assert_eq!(d.backend.inventory.routes[0].interface, "bridge0");
     }
 
     #[test]

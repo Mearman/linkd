@@ -60,6 +60,11 @@ pub struct Config {
     /// between machines that trust each other.
     #[serde(default)]
     pub lan_discovery: bool,
+    /// A file written by `linkctl measure bundle` recording what each peer's parallel cables
+    /// carried alone and together. A peer is spread over its cables only when it shows a gain;
+    /// without the file nothing is spread. Read once at start.
+    #[serde(default)]
+    pub measurements_file: Option<String>,
 }
 
 fn default_status_file() -> String {

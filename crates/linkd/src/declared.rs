@@ -39,6 +39,10 @@ impl<B: Backend> Backend for Declared<B> {
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
         self.backend.captures()
     }
+
+    fn can_spread(&self) -> bool {
+        self.backend.can_spread()
+    }
 }
 
 #[cfg(test)]

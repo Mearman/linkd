@@ -8,7 +8,8 @@ use link_core::journal::{self, command};
 use link_core::reconcile::{Backend, BackendError, Capture, Undo};
 use link_core::system::System;
 use link_core::{
-    Action, Address, AddressSource, Interface, Inventory, Medium, RdmaPort, RouteEntry,
+    Action, Address, AddressSource, Interface, Inventory, Medium, NextHop, RdmaPort, RouteEntry,
+    SpreadRoute,
 };
 use serde::Deserialize;
 use std::net::Ipv4Addr;
@@ -52,11 +53,51 @@ pub const ROUTE_PROTOCOL: &str = "99";
 
 const IP_ROUTE_OWNED: &[&str] = &["ip", "-j", "route", "show", "proto", ROUTE_PROTOCOL];
 
+/// The hash policy that makes a multipath route spread flows by their transport ports as well as
+/// their addresses; with the default policy every flow between two hosts takes one next hop.
+const MULTIPATH_HASH: &str = "net.ipv4.fib_multipath_hash_policy";
+const MULTIPATH_HASH_L4: &str = "1";
+
+/// A route linkd owns as `ip -j route` prints it: a single next hop carries `gateway` and `dev`,
+/// a multipath route carries them per entry of `nexthops` instead.
 #[derive(Deserialize)]
 struct OwnedRoute {
     dst: String,
+    gateway: Option<String>,
+    dev: Option<String>,
+    #[serde(default)]
+    nexthops: Vec<OwnedNextHop>,
+}
+
+#[derive(Deserialize)]
+struct OwnedNextHop {
     gateway: String,
     dev: String,
+}
+
+/// The `ip route replace` arguments that install a spread route with equal weights.
+fn spread_arguments(route: &SpreadRoute) -> Vec<String> {
+    let mut argv: Vec<String> = ["ip", "route", "replace"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    argv.push(format!("{}/32", route.destination));
+    argv.push("proto".into());
+    argv.push(ROUTE_PROTOCOL.into());
+    for hop in &route.hops {
+        for word in [
+            "nexthop",
+            "via",
+            &hop.via.to_string(),
+            "dev",
+            &hop.interface,
+            "weight",
+            "1",
+        ] {
+            argv.push(word.into());
+        }
+    }
+    argv
 }
 
 /// Linux backend for one machine.
@@ -302,24 +343,50 @@ impl<S: System> Backend for LinuxBackend<S> {
         let owned: Vec<OwnedRoute> =
             serde_json::from_str(&self.system.run(IP_ROUTE_OWNED).map_err(BackendError)?)
                 .map_err(|e| BackendError(format!("ip -j route proto: {e}")))?;
-        let routes = owned
-            .into_iter()
-            .filter_map(|r| {
-                Some(RouteEntry {
-                    destination: r.dst.trim_end_matches("/32").parse().ok()?,
-                    via: r.gateway.parse().ok()?,
-                    interface: r.dev,
+        let mut routes = Vec::new();
+        let mut spread = Vec::new();
+        for route in owned {
+            let Ok(destination) = route.dst.trim_end_matches("/32").parse::<Ipv4Addr>() else {
+                continue;
+            };
+            if route.nexthops.is_empty() {
+                if let (Some(gateway), Some(dev)) = (route.gateway, route.dev)
+                    && let Ok(via) = gateway.parse()
+                {
+                    routes.push(RouteEntry {
+                        destination,
+                        via,
+                        interface: dev,
+                    });
+                }
+                continue;
+            }
+            let mut hops: Vec<NextHop> = route
+                .nexthops
+                .into_iter()
+                .filter_map(|hop| {
+                    Some(NextHop {
+                        via: hop.gateway.parse().ok()?,
+                        interface: hop.dev,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            hops.sort();
+            spread.push(SpreadRoute { destination, hops });
+        }
         let rdma = self.rdma_ports()?;
         Ok(Inventory {
             interfaces,
             rdma,
             forwarding,
             routes,
+            spread,
             ..Inventory::default()
         })
+    }
+
+    fn can_spread(&self) -> bool {
+        true
     }
 
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
@@ -489,6 +556,61 @@ impl<S: System> Backend for LinuxBackend<S> {
                     .map_err(BackendError)?;
                 Ok(undo)
             }
+            Action::AddSpreadRoute(route) => {
+                let destination = format!("{}/32", route.destination);
+                let mut steps = vec![command(&[
+                    "ip",
+                    "route",
+                    "del",
+                    &destination,
+                    "proto",
+                    ROUTE_PROTOCOL,
+                ])];
+                let prior = self
+                    .system
+                    .run(&["sysctl", "-n", MULTIPATH_HASH])
+                    .map_err(BackendError)?;
+                let prior = prior.trim().to_string();
+                if prior != MULTIPATH_HASH_L4 {
+                    steps.push(command(&[
+                        "sysctl",
+                        "-w",
+                        &format!("{MULTIPATH_HASH}={prior}"),
+                    ]));
+                }
+                let undo = Undo {
+                    action: action.clone(),
+                    steps,
+                };
+                self.journal(&undo)?;
+                if prior != MULTIPATH_HASH_L4 {
+                    self.system
+                        .run(&[
+                            "sysctl",
+                            "-w",
+                            &format!("{MULTIPATH_HASH}={MULTIPATH_HASH_L4}"),
+                        ])
+                        .map_err(BackendError)?;
+                }
+                let argv = spread_arguments(route);
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                self.system.run(&argv).map_err(BackendError)?;
+                Ok(undo)
+            }
+            Action::RemoveSpreadRoute(route) => {
+                let destination = format!("{}/32", route.destination);
+                let restore = spread_arguments(route);
+                let restore: Vec<&str> = restore.iter().map(String::as_str).collect();
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: vec![command(&restore)],
+                };
+                self.journal(&undo)?;
+                self.system
+                    .run(&["ip", "route", "del", &destination, "proto", ROUTE_PROTOCOL])
+                    .map_err(BackendError)?;
+                Ok(undo)
+            }
             Action::MarkUnmanaged { interface } => {
                 let path = format!("/etc/NetworkManager/conf.d/90-linkd-{interface}.conf");
                 let undo = Undo {
@@ -595,6 +717,7 @@ mod tests {
                     .cloned()
                     .ok_or_else(|| "no such directory".into()),
                 ["sysctl", "-n", "net.ipv4.ip_forward"] => Ok(self.forwarding.clone()),
+                ["sysctl", "-n", "net.ipv4.fib_multipath_hash_policy"] => Ok("0\n".into()),
                 ["ip", "-j", "route", "show", "proto", "99"] => Ok(self.owned_routes.clone()),
                 other => {
                     self.events.push(other.join(" "));
@@ -690,6 +813,7 @@ mod tests {
                 via: Ipv4Addr::new(169, 254, 1, 1),
                 interface: "enx0a1b2c3d4e5f".into(),
             }],
+            ..DesiredRouting::default()
         };
         let outcome = reconcile_routing(&mut backend, &desired).unwrap();
         let events = &backend.system.events;
@@ -702,6 +826,83 @@ mod tests {
         }
         assert!(outcome.applied.len() >= 3);
         assert!(backend.system.files[JOURNAL_PATH].contains("net.ipv4.ip_forward=0"));
+    }
+
+    fn spread_route() -> SpreadRoute {
+        SpreadRoute {
+            destination: Ipv4Addr::new(192, 0, 2, 9),
+            hops: vec![
+                NextHop {
+                    via: Ipv4Addr::new(169, 254, 1, 2),
+                    interface: "cab0".into(),
+                },
+                NextHop {
+                    via: Ipv4Addr::new(169, 254, 2, 2),
+                    interface: "cab1".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_multipath_route_is_read_as_a_spread_route_and_a_single_route_is_not() {
+        let mut fake = Fake::spark("10000\n");
+        // The shape `ip -j route show proto 99` prints: next hops are nested, not top-level.
+        fake.owned_routes = r#"[
+            {"dst":"192.0.2.9","protocol":"99","flags":[],"nexthops":[
+                {"gateway":"169.254.2.2","dev":"cab1","weight":1,"flags":[]},
+                {"gateway":"169.254.1.2","dev":"cab0","weight":1,"flags":[]}]},
+            {"dst":"192.0.2.7","gateway":"169.254.1.2","dev":"cab0","protocol":"99","flags":[]}]"#
+            .into();
+        let inventory = LinuxBackend::new(fake, "example-host").inventory().unwrap();
+        assert_eq!(inventory.spread, vec![spread_route()]);
+        assert_eq!(inventory.routes.len(), 1);
+        assert_eq!(inventory.routes[0].destination, Ipv4Addr::new(192, 0, 2, 7));
+    }
+
+    #[test]
+    fn a_spread_route_is_installed_as_one_weighted_multipath_route_and_undone_through_the_journal()
+    {
+        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "example-host");
+        let undo = backend
+            .apply(&Action::AddSpreadRoute(spread_route()))
+            .unwrap();
+        let events = &backend.system.events;
+        for expected in [
+            "sysctl -w net.ipv4.fib_multipath_hash_policy=1",
+            "ip route replace 192.0.2.9/32 proto 99 nexthop via 169.254.1.2 dev cab0 weight 1 nexthop via 169.254.2.2 dev cab1 weight 1",
+        ] {
+            assert!(events.iter().any(|e| e == expected), "missing {expected}");
+        }
+        let undone: Vec<String> = undo.steps.iter().map(|s| s.join(" ")).collect();
+        assert_eq!(
+            undone,
+            [
+                "ip route del 192.0.2.9/32 proto 99",
+                "sysctl -w net.ipv4.fib_multipath_hash_policy=0"
+            ]
+        );
+        assert!(backend.system.files[JOURNAL_PATH].contains("fib_multipath_hash_policy=0"));
+    }
+
+    #[test]
+    fn removing_a_spread_route_deletes_it_and_the_journal_can_put_it_back() {
+        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "example-host");
+        let undo = backend
+            .apply(&Action::RemoveSpreadRoute(spread_route()))
+            .unwrap();
+        assert!(
+            backend
+                .system
+                .events
+                .iter()
+                .any(|e| e == "ip route del 192.0.2.9/32 proto 99")
+        );
+        assert!(
+            undo.steps[0]
+                .join(" ")
+                .starts_with("ip route replace 192.0.2.9/32 proto 99 nexthop")
+        );
     }
 
     // SYNTHETIC: the sysfs layout the kernel's stable ABI documents for an RDMA port, with a

@@ -5,6 +5,7 @@
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use link_core::probe::LAN_COST;
+use link_core::reconcile::Spreading;
 use link_core::routing::{DirectLink, Routing, bundles, routes};
 use link_core::{DesiredRouting, NextHop, RouteEntry, SpreadRoute};
 use link_proto::{Advert, Hello, LinkAdvert, Message, Reject, Verifier, seal};
@@ -48,8 +49,9 @@ pub struct Node {
     interfaces: Vec<String>,
     /// The interfaces that are a shared LAN or Wi-Fi segment, not a cable.
     lan: BTreeSet<String>,
-    /// Neighbours whose parallel cables measured as carrying more together than one alone.
-    spread: BTreeSet<String>,
+    /// How traffic is shared between the parallel cables of each neighbour whose cables measured as
+    /// carrying more together than one alone.
+    spread: BTreeMap<String, Spreading>,
     /// Peers heard directly, with the interface each was heard on.
     direct: BTreeMap<(String, String), Neighbour>,
     /// This machine's own address on each interface that has one.
@@ -82,7 +84,7 @@ impl Node {
             seq: 0,
             interfaces: Vec::new(),
             lan: BTreeSet::new(),
-            spread: BTreeSet::new(),
+            spread: BTreeMap::new(),
             direct: BTreeMap::new(),
             addresses: BTreeMap::new(),
             adverts: BTreeMap::new(),
@@ -121,15 +123,14 @@ impl Node {
         }
     }
 
-    /// Whether traffic to `peer`, and traffic relayed through it, is spread over its up cables of the
-    /// lowest cost, one next hop per cable. Off by default: two cables between a pair do not always carry more together
-    /// than one, so it is turned on only for a peer whose measurement showed a gain.
-    pub fn set_spread(&mut self, peer: &str, spread: bool) {
-        if spread {
-            self.spread.insert(peer.to_owned());
-        } else {
-            self.spread.remove(peer);
-        }
+    /// How traffic to `peer`, and traffic relayed through it, is shared between its up cables of the
+    /// lowest cost. `None`, the default, keeps one path: two cables between a pair do not always
+    /// carry more together than one, so it is set only for a peer whose measurement showed a gain.
+    pub fn set_spreading(&mut self, peer: &str, spreading: Option<Spreading>) {
+        match spreading {
+            Some(spreading) => self.spread.insert(peer.to_owned(), spreading),
+            None => self.spread.remove(peer),
+        };
     }
 
     fn penalty(&self, interface: &str) -> u32 {
@@ -437,7 +438,7 @@ impl Node {
     /// marked for spreading and has at least two of them. A LAN or Wi-Fi segment is never one, and
     /// a slower cable carries traffic only when the faster ones are down.
     fn spread_hops(&self, peer: &str, links: &[UsableLink]) -> Vec<NextHop> {
-        if !self.spread.contains(peer) {
+        if !self.spread.contains_key(peer) {
             return Vec::new();
         }
         let cables: Vec<DirectLink> = links
@@ -485,6 +486,10 @@ impl Node {
     /// is routed via that neighbour's address on the link. A neighbour's own address is routed on
     /// the cable it belongs to: every cable uses the same link-local network, so the host's own
     /// route to that network reaches the neighbours on one cable only.
+    ///
+    /// Over cables that share traffic per flow each of those addresses has a route with every cable
+    /// as a next hop. Per destination, the neighbour's own addresses stay on their cables and the
+    /// addresses behind it take the cables in turn.
     pub fn desired_routing(&self) -> DesiredRouting {
         let routing = self.routing();
         let mut next_hops: BTreeMap<&str, &str> = self
@@ -502,15 +507,18 @@ impl Node {
         );
         let mut routes = Vec::new();
         let mut spread = Vec::new();
+        // How many addresses have been shared out over the cables to each neighbour.
+        let mut shared: BTreeMap<&str, usize> = BTreeMap::new();
         for (machine, next_hop) in next_hops {
             let links = self.usable_links(next_hop);
             let hops = self.spread_hops(next_hop, &links);
+            let per_flow = self.spread.get(next_hop) == Some(&Spreading::PerFlow);
             // The cheapest link; the first of equals, so a tie goes to the lowest interface name.
             let Some(best) = links.iter().min_by_key(|link| link.cost) else {
                 continue;
             };
             for destination in self.addresses_of(machine) {
-                if !hops.is_empty() {
+                if per_flow && !hops.is_empty() {
                     spread.push(SpreadRoute {
                         destination,
                         hops: hops.clone(),
@@ -520,7 +528,15 @@ impl Node {
                 let own_cable = links
                     .iter()
                     .find(|link| link.cable && link.hop.via == destination);
-                let hop = &own_cable.unwrap_or(best).hop;
+                let hop = if let Some(link) = own_cable {
+                    &link.hop
+                } else if hops.is_empty() {
+                    &best.hop
+                } else {
+                    let turn = shared.entry(next_hop).or_default();
+                    *turn += 1;
+                    &hops[(*turn - 1) % hops.len()]
+                };
                 routes.push(RouteEntry {
                     destination,
                     via: hop.via,

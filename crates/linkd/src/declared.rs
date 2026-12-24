@@ -7,7 +7,7 @@
 //! and the daemon joins it exactly as it would a recognised one.
 
 use crate::config::LinkConfig;
-use link_core::reconcile::{Backend, BackendError, Capture, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
 use link_core::{Action, Inventory};
 
 pub struct Declared<B: Backend> {
@@ -40,8 +40,8 @@ impl<B: Backend> Backend for Declared<B> {
         self.backend.captures()
     }
 
-    fn can_spread(&self) -> bool {
-        self.backend.can_spread()
+    fn spreading(&self) -> Option<Spreading> {
+        self.backend.spreading()
     }
 }
 

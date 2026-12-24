@@ -5,7 +5,7 @@
 //! against captured output without touching a machine.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
 use link_core::system::System;
 use link_core::{
     Action, Address, AddressSource, Interface, Inventory, Medium, NextHop, RdmaPort, RouteEntry,
@@ -409,8 +409,8 @@ impl<S: System> Backend for LinuxBackend<S> {
         })
     }
 
-    fn can_spread(&self) -> bool {
-        true
+    fn spreading(&self) -> Option<Spreading> {
+        Some(Spreading::PerFlow)
     }
 
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {

@@ -25,6 +25,13 @@ jobs:
       - run: cargo run -q --locked -p xtask -- check-pure-rust
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # What the backend's route commands do to the real kernel. The runner is discarded after.
+      - if: runner.os == 'macOS'
+        run: |
+          cargo test -p linkd --test kernel_routes --locked --no-run
+          sudo env "PATH=$PATH" "HOME=$HOME" cargo test -p linkd --test kernel_routes --locked -- --ignored --nocapture
+      - if: runner.os == 'Windows'
+        run: cargo test -p linkd --test kernel_routes --locked -- --ignored --nocapture
 
   # Two real daemons in network namespaces joined by virtual Ethernet pairs: the kernel's multicast
   # delivery and each frame's source scope id under the real transport. Kernel-level evidence on

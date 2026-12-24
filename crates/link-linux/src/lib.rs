@@ -757,7 +757,7 @@ mod tests {
     use link_core::{Diagnosis, plan};
     use std::collections::BTreeMap;
 
-    /// Captured from a Spark with a Mac on the USB-C port (cdc_ncm) and an uplink on eth0.
+    /// Captured from a DGX Spark with a Mac on the USB-C port (cdc_ncm) and an uplink on eth0.
     const IP_ADDR: &str = r#"[
       {"ifname":"lo","operstate":"UNKNOWN","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
       {"ifname":"eth0","operstate":"UP","addr_info":[{"family":"inet","local":"10.0.0.7","prefixlen":24}]},
@@ -781,7 +781,7 @@ mod tests {
     }
 
     impl Fake {
-        fn spark(speed: &str) -> Self {
+        fn with_ncm_link(speed: &str) -> Self {
             let mut f = Fake {
                 ip_addr: IP_ADDR.into(),
                 nmcli: NMCLI.into(),
@@ -842,7 +842,7 @@ mod tests {
 
     #[test]
     fn inventory_classifies_the_ncm_link_and_leaves_the_uplink_alone() {
-        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "spark");
+        let mut backend = LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a");
         let inventory = backend.inventory().unwrap();
         let by = |n: &str| inventory.interfaces.iter().find(|i| i.name == n).unwrap();
         assert_eq!(by("enx0a1b2c3d4e5f").medium, Some(Medium::UsbNcm));
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn reconcile_journals_each_change_before_making_it() {
-        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "spark");
+        let mut backend = LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a");
         let outcome = reconcile(&mut backend).unwrap();
         assert_eq!(outcome.applied.len(), 2);
         let events = &backend.system.events;
@@ -874,19 +874,19 @@ mod tests {
 
     #[test]
     fn a_configured_link_needs_nothing() {
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         fake.ip_addr = IP_ADDR.replace(
             r#""ifname":"enx0a1b2c3d4e5f","operstate":"UP","addr_info":[]"#,
             r#""ifname":"enx0a1b2c3d4e5f","operstate":"UP","addr_info":[{"family":"inet","local":"169.254.3.9","prefixlen":16}]"#,
         );
         fake.nmcli = "eth0:connected\nenx0a1b2c3d4e5f:unmanaged\n".into();
-        let mut backend = LinuxBackend::new(fake, "spark");
+        let mut backend = LinuxBackend::new(fake, "host-a");
         assert!(reconcile(&mut backend).unwrap().applied.is_empty());
     }
 
     #[test]
     fn a_link_that_trained_only_usb2_is_diagnosed() {
-        let mut backend = LinuxBackend::new(Fake::spark("480\n"), "spark");
+        let mut backend = LinuxBackend::new(Fake::with_ncm_link("480\n"), "host-a");
         let inventory = backend.inventory().unwrap();
         assert!(
             plan(&inventory)
@@ -900,9 +900,9 @@ mod tests {
 
     #[test]
     fn link_local_address_is_stable_and_in_range() {
-        let a = link_local_address("spark", "enx1");
-        assert_eq!(a, link_local_address("spark", "enx1"));
-        assert_ne!(a, link_local_address("m3", "enx1"));
+        let a = link_local_address("host-a", "enx1");
+        assert_eq!(a, link_local_address("host-a", "enx1"));
+        assert_ne!(a, link_local_address("host-b", "enx1"));
         assert!(a.is_link_local());
         assert!(a.octets()[2] != 0 && a.octets()[3] != 0);
     }
@@ -911,11 +911,11 @@ mod tests {
     fn owned_routes_and_forwarding_are_read_and_a_relay_is_configured_through_the_journal() {
         use link_core::DesiredRouting;
         use link_core::reconcile::reconcile_routing;
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         fake.owned_routes =
             r#"[{"dst":"169.254.9.9","gateway":"169.254.1.1","dev":"enx0a1b2c3d4e5f","protocol":"99"}]"#
                 .into();
-        let mut backend = LinuxBackend::new(fake, "spark");
+        let mut backend = LinuxBackend::new(fake, "host-a");
         let inventory = backend.inventory().unwrap();
         assert_eq!(inventory.routes.len(), 1);
         assert!(!inventory.forwarding);
@@ -948,11 +948,11 @@ mod tests {
             via: Ipv4Addr::new(169, 254, 2, 2),
             interface: "cab1".into(),
         };
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         fake.owned_routes =
             r#"[{"dst":"169.254.2.2","dev":"cab1","protocol":"99","scope":"link","flags":[]}]"#
                 .into();
-        let mut backend = LinuxBackend::new(fake, "example-host");
+        let mut backend = LinuxBackend::new(fake, "host-a");
         assert_eq!(backend.inventory().unwrap().routes, vec![route.clone()]);
         backend.apply(&Action::AddRoute(route.clone())).unwrap();
         let install = "ip route replace 169.254.2.2/32 dev cab1 scope link proto 99";
@@ -979,7 +979,7 @@ mod tests {
 
     #[test]
     fn a_multipath_route_is_read_as_a_spread_route_and_a_single_route_is_not() {
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         // The shape `ip -j route show proto 99` prints: next hops are nested, not top-level.
         fake.owned_routes = r#"[
             {"dst":"192.0.2.9","protocol":"99","flags":[],"nexthops":[
@@ -987,7 +987,7 @@ mod tests {
                 {"gateway":"169.254.1.2","dev":"cab0","weight":1,"flags":[]}]},
             {"dst":"192.0.2.7","gateway":"169.254.1.2","dev":"cab0","protocol":"99","flags":[]}]"#
             .into();
-        let inventory = LinuxBackend::new(fake, "example-host").inventory().unwrap();
+        let inventory = LinuxBackend::new(fake, "host-a").inventory().unwrap();
         assert_eq!(inventory.spread, vec![spread_route()]);
         assert_eq!(inventory.routes.len(), 1);
         assert_eq!(inventory.routes[0].destination, Ipv4Addr::new(192, 0, 2, 7));
@@ -996,7 +996,7 @@ mod tests {
     #[test]
     fn a_spread_route_is_installed_as_one_weighted_multipath_route_and_undone_through_the_journal()
     {
-        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "example-host");
+        let mut backend = LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a");
         let undo = backend
             .apply(&Action::AddSpreadRoute(spread_route()))
             .unwrap();
@@ -1020,7 +1020,7 @@ mod tests {
 
     #[test]
     fn removing_a_spread_route_deletes_it_and_the_journal_can_put_it_back() {
-        let mut backend = LinuxBackend::new(Fake::spark("10000\n"), "example-host");
+        let mut backend = LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a");
         let undo = backend
             .apply(&Action::RemoveSpreadRoute(spread_route()))
             .unwrap();
@@ -1041,7 +1041,7 @@ mod tests {
     // SYNTHETIC: the sysfs layout the kernel's stable ABI documents for an RDMA port, with a
     // RoCE v2 table entry holding the IPv4-mapped form of the interface address. Not captured.
     fn connectx(address_gid: &str, state: &str) -> Fake {
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         let base = "/sys/class/infiniband/rocep1s0f1";
         for (dir, listing) in [
             ("/sys/class/infiniband", "rocep1s0f1\n"),
@@ -1084,7 +1084,7 @@ mod tests {
     fn a_connectx_port_is_classified_and_its_rdma_state_read() {
         let mut backend = LinuxBackend::new(
             connectx("0000:0000:0000:0000:0000:ffff:a9fe:0707", "4: ACTIVE"),
-            "spark",
+            "host-a",
         );
         let inventory = backend.inventory().unwrap();
         assert_eq!(inventory.interfaces[0].medium, Some(Medium::DirectEthernet));
@@ -1102,7 +1102,7 @@ mod tests {
     fn an_active_port_whose_v2_entry_has_another_address_is_diagnosed() {
         let mut backend = LinuxBackend::new(
             connectx("0000:0000:0000:0000:0000:ffff:0a00:0001", "4: ACTIVE"),
-            "spark",
+            "host-a",
         );
         let inventory = backend.inventory().unwrap();
         assert!(matches!(
@@ -1115,7 +1115,7 @@ mod tests {
     fn a_port_still_initialising_is_diagnosed_and_a_host_without_rdma_reports_none() {
         let mut backend = LinuxBackend::new(
             connectx("0000:0000:0000:0000:0000:ffff:a9fe:0707", "2: INIT"),
-            "spark",
+            "host-a",
         );
         let inventory = backend.inventory().unwrap();
         assert!(matches!(
@@ -1123,7 +1123,7 @@ mod tests {
             link_core::Diagnosis::RdmaPortNotActive { .. }
         ));
         assert!(
-            LinuxBackend::new(Fake::spark("10000\n"), "spark")
+            LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a")
                 .inventory()
                 .unwrap()
                 .rdma
@@ -1146,7 +1146,7 @@ mod tests {
 
     // SYNTHETIC: a plain wired NIC as sysfs describes one (type 1, no DEVTYPE, a device behind it).
     fn plain_nic(address: &str, nm_state: &str, devtype: &str) -> Fake {
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         fake.files
             .insert("/sys/class/net/enp3s0/type".into(), "1\n".into());
         fake.files.insert(
@@ -1449,7 +1449,7 @@ mod tests {
             "someone else told the network manager to leave this one"
         );
         // A link that its driver says is a cable has no LAN to go back to.
-        let mut ncm = LinuxBackend::new(Fake::spark("10000\n"), "spark");
+        let mut ncm = LinuxBackend::new(Fake::with_ncm_link("10000\n"), "host-a");
         reconcile(&mut ncm).unwrap();
         assert!(ncm.inventory().unwrap().returnable.is_empty());
     }
@@ -1524,11 +1524,11 @@ mod tests {
     /// Whether each undo step succeeds on a host that refuses every change and holds `ip_addr` and
     /// `owned_routes`.
     fn undone(ip_addr: &str, owned_routes: &str, steps: &[&str]) -> Vec<bool> {
-        let mut fake = Fake::spark("10000\n");
+        let mut fake = Fake::with_ncm_link("10000\n");
         fake.ip_addr = ip_addr.into();
         fake.owned_routes = owned_routes.into();
         fake.refusing = true;
-        let mut backend = LinuxBackend::new(fake, "spark");
+        let mut backend = LinuxBackend::new(fake, "host-a");
         steps
             .iter()
             .map(|step| {

@@ -408,14 +408,13 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         } else {
             String::new()
         };
-        let interfaces: Vec<&str> = interfaces.iter().copied().collect();
         fs::write(
             &path,
             config(
                 machine,
                 &directory.join(format!("seed-{tag}")),
                 &status,
-                &interfaces,
+                interfaces,
                 &peers,
                 &extra,
             ),

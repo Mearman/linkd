@@ -11,6 +11,8 @@
 
 use link_status::{NeighbourStatus, Status};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -117,7 +119,14 @@ fn config(
 ) -> String {
     let links: Vec<String> = interfaces
         .iter()
-        .map(|i| format!(r#"{{"interface":"{i}","medium":"direct_ethernet"}}"#))
+        .map(|i| {
+            let medium = if i.starts_with("lan") {
+                "lan"
+            } else {
+                "direct_ethernet"
+            };
+            format!(r#"{{"interface":"{i}","medium":"{medium}"}}"#)
+        })
         .collect();
     let peers: Vec<String> = peers
         .iter()
@@ -334,7 +343,7 @@ fn wait_for(what: &str, lab: &Lab, mut ready: impl FnMut() -> bool) {
 
 #[test]
 #[ignore = "needs root, ip and unshare; creates network namespaces"]
-fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() {
+fn traffic_to_a_peer_and_through_it_is_spread_over_the_cables_that_measured_a_gain() {
     assert_eq!(
         run(&["id", "-u"]).trim(),
         "0",
@@ -358,8 +367,13 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
     }
     let [a, b, c] = &names;
 
-    // A and B share two cables; B and C share one. A reaches C only through B.
-    for (left, right, pair) in [(a, b, "cab0"), (a, b, "cab1"), (b, c, "cab2")] {
+    // A and B share two cables and a LAN; B and C share one cable. A reaches C only through B.
+    for (left, right, pair) in [
+        (a, b, "cab0"),
+        (a, b, "cab1"),
+        (b, c, "cab2"),
+        (a, b, "lan0"),
+    ] {
         run(&[
             "ip",
             "-n",
@@ -378,6 +392,13 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         run(&["ip", "-n", left, "link", "set", &format!("{pair}l"), "up"]);
         run(&["ip", "-n", right, "link", "set", &format!("{pair}r"), "up"]);
     }
+    for (namespace, interface, address) in
+        [(a, "lan0l", "192.0.2.1/24"), (b, "lan0r", "192.0.2.2/24")]
+    {
+        run(&[
+            "ip", "-n", namespace, "addr", "add", address, "dev", interface,
+        ]);
+    }
     run(&["mkdir", "-p", "/var/lib/linkd"]);
 
     // What `linkctl measure bundle` records for B: the two cables carried more together than one.
@@ -389,8 +410,14 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
     .unwrap();
 
     let machines = [
-        ("A", SEED_A, a, "a", vec!["cab0l", "cab1l"]),
-        ("B", SEED_B, b, "b", vec!["cab0r", "cab1r", "cab2l"]),
+        ("A", SEED_A, a, "a", vec!["cab0l", "cab1l", "lan0l"]),
+        (
+            "B",
+            SEED_B,
+            b,
+            "b",
+            vec!["cab0r", "cab1r", "cab2l", "lan0r"],
+        ),
         ("C", SEED_C, c, "c", vec!["cab2r"]),
     ];
     let mut keys = Vec::new();
@@ -415,7 +442,12 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         let status = directory.join(format!("status-{tag}.json"));
         let path = directory.join(format!("config-{tag}.json"));
         let extra = if *machine == "A" {
-            format!(r#","measurements_file":"{}""#, measurements.display())
+            format!(
+                r#","lan_discovery":true,"measurements_file":"{}""#,
+                measurements.display()
+            )
+        } else if *machine == "B" {
+            r#","lan_discovery":true"#.to_owned()
         } else {
             String::new()
         };
@@ -449,21 +481,40 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         });
     }
 
-    // A holds one multipath route to C: a next hop through each cable to B, B's address on each.
-    let multipath = || owned_routes(a).into_iter().find(|r| nexthops(r).len() == 2);
-    wait_for("A's multipath route to C", &lab, || multipath().is_some());
-    let route = multipath().unwrap();
+    // A holds one multipath route to each address of B and to C behind it: a next hop through each
+    // cable to B, B's address on each. The LAN is heard too, and is a next hop of none of them.
+    let destinations = || {
+        let mut addresses = vec![
+            address_of(b, "cab0r"),
+            address_of(b, "cab1r"),
+            address_of(b, "cab2l"),
+            address_of(c, "cab2r"),
+        ];
+        addresses.sort();
+        addresses
+    };
+    wait_for("A to hear B on the LAN as well", &lab, || {
+        lab.daemons[0]
+            .neighbours()
+            .contains(&("lan0l".to_owned(), "B".to_owned()))
+    });
+    wait_for("A's routes to B and C", &lab, || {
+        let mut routed: Vec<String> = owned_routes(a)
+            .iter()
+            .filter(|route| nexthops(route).len() == 2)
+            .map(|route| route["dst"].as_str().unwrap().to_owned())
+            .collect();
+        routed.sort();
+        routed == destinations()
+    });
     let mut expected = vec![
         ("cab0l".to_owned(), address_of(b, "cab0r")),
         ("cab1l".to_owned(), address_of(b, "cab1r")),
     ];
     expected.sort();
-    assert_eq!(nexthops(&route), expected);
-    assert_eq!(
-        route["dst"].as_str().unwrap(),
-        address_of(c, "cab2r"),
-        "the multipath route leads to C's address"
-    );
+    for route in owned_routes(a) {
+        assert_eq!(nexthops(&route), expected, "{route}");
+    }
     assert_eq!(
         run(&[
             "ip",
@@ -488,20 +539,150 @@ fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() 
         reaches(a, &address_of(c, "cab2r"))
     });
 
-    // Later rounds find it already in place, so it is not replaced or duplicated.
-    std::thread::sleep(Duration::from_secs(2));
-    let routes = owned_routes(a);
-    assert_eq!(routes.iter().filter(|r| nexthops(r).len() == 2).count(), 1);
-    assert_eq!(routes.len(), 1, "no stray single route to C beside it");
+    // Real connections to one address of B leave over both cables, and every byte arrives.
+    let _server = serve(b);
+    let peer = format!("{}:{PORT}", address_of(b, "cab0r"));
+    let sent = |interface: &str| transmitted(a, interface);
+    let before = [sent("cab0l"), sent("cab1l"), sent("lan0l")];
+    send(a, &peer);
+    for (index, cable) in ["cab0l", "cab1l"].into_iter().enumerate() {
+        assert!(
+            sent(cable) - before[index] >= FLOW_BYTES,
+            "{cable} carried none of the {FLOWS} connections"
+        );
+    }
+    assert!(
+        sent("lan0l") - before[2] < FLOW_BYTES,
+        "the LAN carried a connection though both cables are up"
+    );
 
-    // With one cable gone the route to C goes through the other, as an ordinary route.
+    // Later rounds find the routes already in place, so none is replaced or duplicated.
+    let settled = owned_routes(a);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(owned_routes(a), settled);
+
+    // With one cable gone everything goes through the other, over ordinary routes.
     run(&["ip", "-n", a, "link", "del", "cab0l"]);
     wait_for(
-        "A's single route to C through the remaining cable",
+        "A's single routes through the remaining cable",
         &lab,
         || {
             let routes = owned_routes(a);
-            routes.len() == 1 && nexthops(&routes[0]).is_empty() && routes[0]["dev"] == "cab1l"
+            routes.len() == 3
+                && routes
+                    .iter()
+                    .all(|route| nexthops(route).is_empty() && route["dev"] == "cab1l")
         },
     );
+    send(a, &format!("{}:{PORT}", address_of(b, "cab1r")));
+    wait_for("A to reach C over the remaining cable", &lab, || {
+        reaches(a, &address_of(c, "cab2r"))
+    });
+}
+
+/// How many connections a traffic check opens at once, and what each carries. The kernel picks a
+/// next hop per connection by a hash of its ports, so all of them on one of two cables has a
+/// chance of one in 2^(FLOWS - 1).
+const FLOWS: usize = 32;
+const FLOW_BYTES: u64 = 256 * 1024;
+const PORT: u16 = 41700;
+
+/// What this test binary does when a test starts it again inside a namespace: `serve` answers
+/// each connection with the number of bytes it received, and `send <address>` opens [`FLOWS`]
+/// connections there and checks each answer.
+const ROLE: &str = "LINKD_NETNS_ROLE";
+
+/// A process that is stopped when the test is done with it.
+struct Helper(Child);
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// This test binary in a namespace, running only [`helper`] in the given role.
+fn helper_command(namespace: &str, role: &str) -> Command {
+    let mut command = Command::new("ip");
+    command
+        .args(["netns", "exec", namespace])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "helper", "--nocapture"])
+        .env(ROLE, role);
+    command
+}
+
+/// Starts the server and returns once it accepts connections.
+fn serve(namespace: &str) -> Helper {
+    let child = helper_command(namespace, "serve")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !run(&["ip", "netns", "exec", namespace, "ss", "-Hltn"]).contains(&format!(":{PORT} ")) {
+        assert!(start.elapsed() < DEADLINE, "the server never listened");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Helper(child)
+}
+
+fn send(namespace: &str, to: &str) {
+    let output = helper_command(namespace, &format!("send {to}"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "sending to {to}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The bytes an interface has sent.
+fn transmitted(namespace: &str, interface: &str) -> u64 {
+    let links: Vec<serde_json::Value> = serde_json::from_str(&run(&[
+        "ip", "-n", namespace, "-s", "-j", "link", "show", "dev", interface,
+    ]))
+    .unwrap();
+    links[0]["stats64"]["tx"]["bytes"].as_u64().unwrap()
+}
+
+#[test]
+#[ignore = "a part of the other tests, which start it inside a namespace"]
+fn helper() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    match role.split_once(' ') {
+        None => {
+            let listener = TcpListener::bind(("0.0.0.0", PORT)).unwrap();
+            for connection in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut connection = connection.unwrap();
+                    let received = std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+                    connection.write_all(&received.to_be_bytes()).unwrap();
+                });
+            }
+        }
+        Some((_, to)) => {
+            let flows: Vec<_> = (0..FLOWS)
+                .map(|_| {
+                    let to = to.to_owned();
+                    std::thread::spawn(move || {
+                        let mut connection = TcpStream::connect(to).unwrap();
+                        let size = usize::try_from(FLOW_BYTES).unwrap();
+                        connection.write_all(&vec![0; size]).unwrap();
+                        connection.shutdown(Shutdown::Write).unwrap();
+                        let mut answer = [0; 8];
+                        connection.read_exact(&mut answer).unwrap();
+                        assert_eq!(u64::from_be_bytes(answer), FLOW_BYTES);
+                    })
+                })
+                .collect();
+            for flow in flows {
+                flow.join().unwrap();
+            }
+        }
+    }
 }

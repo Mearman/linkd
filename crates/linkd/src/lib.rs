@@ -5,7 +5,7 @@
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use link_core::probe::LAN_COST;
-use link_core::routing::{DirectLink, Routing, routes};
+use link_core::routing::{DirectLink, Routing, bundles, routes};
 use link_core::{DesiredRouting, NextHop, RouteEntry, SpreadRoute};
 use link_proto::{Advert, Hello, LinkAdvert, Message, Reject, Verifier, seal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,14 @@ struct Neighbour {
     address: Option<Ipv4Addr>,
     /// Ticks since this peer's last hello, counted by [`Node::age`].
     silent: u32,
+}
+
+/// A link to a neighbour that can carry a route.
+struct UsableLink {
+    hop: NextHop,
+    cost: u32,
+    /// Whether it is a cable, not a LAN or Wi-Fi segment.
+    cable: bool,
 }
 
 pub struct Node {
@@ -113,8 +121,8 @@ impl Node {
         }
     }
 
-    /// Whether traffic relayed through `peer` is spread over every up cable to it, one next hop
-    /// per cable. Off by default: two cables between a pair do not always carry more together
+    /// Whether traffic to `peer`, and traffic relayed through it, is spread over its up cables of the
+    /// lowest cost, one next hop per cable. Off by default: two cables between a pair do not always carry more together
     /// than one, so it is turned on only for a peer whose measurement showed a gain.
     pub fn set_spread(&mut self, peer: &str, spread: bool) {
         if spread {
@@ -406,78 +414,122 @@ impl Node {
         links
     }
 
+    /// The links to a peer that can carry a route: up, and with the peer's address known. Ordered
+    /// by interface name.
+    fn usable_links(&self, peer: &str) -> Vec<UsableLink> {
+        self.direct
+            .iter()
+            .filter(|((_, p), neighbour)| p == peer && neighbour.up)
+            .filter_map(|((interface, _), neighbour)| {
+                Some(UsableLink {
+                    hop: NextHop {
+                        via: neighbour.address?,
+                        interface: interface.clone(),
+                    },
+                    cost: neighbour.cost,
+                    cable: !self.lan.contains(interface),
+                })
+            })
+            .collect()
+    }
+
+    /// The next hops traffic to a peer is spread over: its cables of the lowest cost, when it is
+    /// marked for spreading and has at least two of them. A LAN or Wi-Fi segment is never one, and
+    /// a slower cable carries traffic only when the faster ones are down.
+    fn spread_hops(&self, peer: &str, links: &[UsableLink]) -> Vec<NextHop> {
+        if !self.spread.contains(peer) {
+            return Vec::new();
+        }
+        let cables: Vec<DirectLink> = links
+            .iter()
+            .filter(|link| link.cable)
+            .map(|link| DirectLink {
+                name: link.hop.interface.clone(),
+                a: self.machine.clone(),
+                b: peer.to_owned(),
+                up: true,
+                cost: link.cost,
+            })
+            .collect();
+        let members: BTreeSet<String> = bundles(&cables)
+            .into_iter()
+            .flat_map(|bundle| bundle.members)
+            .collect();
+        let mut hops: Vec<NextHop> = links
+            .iter()
+            .filter(|link| members.contains(&link.hop.interface))
+            .map(|link| link.hop.clone())
+            .collect();
+        hops.sort();
+        hops
+    }
+
+    /// Every address of a machine that a route may lead to: those it advertises, and those heard
+    /// from it on a cable. An address on a LAN is not one, since the LAN already reaches it.
+    fn addresses_of(&self, machine: &str) -> BTreeSet<Ipv4Addr> {
+        let advertised = self
+            .decoded
+            .get(machine)
+            .into_iter()
+            .flat_map(|advert| advert.addresses.iter().copied());
+        let heard = self
+            .usable_links(machine)
+            .into_iter()
+            .filter(|link| link.cable)
+            .map(|link| link.hop.via);
+        advertised.chain(heard).collect()
+    }
+
     /// What this machine's host should hold: forwarding only if it relays for others, and a host
-    /// route to every address of each machine it reaches through a neighbour, via that
-    /// neighbour's address on the link.
+    /// route to every address of each machine it can reach. A machine reached through a neighbour
+    /// is routed via that neighbour's address on the link. A neighbour's own address is routed on
+    /// the cable it belongs to: every cable uses the same link-local network, so the host's own
+    /// route to that network reaches the neighbours on one cable only.
     pub fn desired_routing(&self) -> DesiredRouting {
         let routing = self.routing();
-        let mine = || routing.routes.iter().filter(|r| r.from == self.machine);
-        // A neighbour marked for spreading, with every cable to it that is up and addressed,
-        // gets one multipath route per destination; with fewer than two such cables the
-        // ordinary single route below carries it.
-        let spread_hops = |peer: &str| -> Vec<NextHop> {
-            if !self.spread.contains(peer) {
-                return Vec::new();
-            }
-            let mut hops: Vec<NextHop> = self
-                .direct
+        let mut next_hops: BTreeMap<&str, &str> = self
+            .direct
+            .iter()
+            .filter(|(_, neighbour)| neighbour.up)
+            .map(|((_, peer), _)| (peer.as_str(), peer.as_str()))
+            .collect();
+        next_hops.extend(
+            routing
+                .routes
                 .iter()
-                .filter(|((_, p), n)| p == peer && n.up)
-                .filter_map(|((interface, _), n)| {
-                    Some(NextHop {
-                        via: n.address?,
-                        interface: interface.clone(),
-                    })
-                })
-                .collect();
-            hops.sort();
-            if hops.len() < 2 { Vec::new() } else { hops }
-        };
-        let spread = mine()
-            .filter_map(|r| {
-                let hops = spread_hops(&r.next_hop);
-                if hops.is_empty() {
-                    return None;
+                .filter(|r| r.from == self.machine)
+                .map(|r| (r.to.as_str(), r.next_hop.as_str())),
+        );
+        let mut routes = Vec::new();
+        let mut spread = Vec::new();
+        for (machine, next_hop) in next_hops {
+            let links = self.usable_links(next_hop);
+            let hops = self.spread_hops(next_hop, &links);
+            // The cheapest link; the first of equals, so a tie goes to the lowest interface name.
+            let Some(best) = links.iter().min_by_key(|link| link.cost) else {
+                continue;
+            };
+            for destination in self.addresses_of(machine) {
+                if !hops.is_empty() {
+                    spread.push(SpreadRoute {
+                        destination,
+                        hops: hops.clone(),
+                    });
+                    continue;
                 }
-                let destination = self.decoded.get(&r.to)?;
-                Some(
-                    destination
-                        .addresses
-                        .iter()
-                        .map(move |&address| SpreadRoute {
-                            destination: address,
-                            hops: hops.clone(),
-                        }),
-                )
-            })
-            .flatten()
-            .collect();
-        let routes = mine()
-            .filter(|r| spread_hops(&r.next_hop).is_empty())
-            .filter_map(|r| {
-                // The cheapest up cable to the next hop that has an address to route through; the
-                // map is ordered by interface, so a tie goes to the lowest name.
-                let (interface, neighbour) = self
-                    .direct
+                let own_cable = links
                     .iter()
-                    .filter(|((_, peer), n)| *peer == r.next_hop && n.up && n.address.is_some())
-                    .min_by_key(|(_, n)| n.cost)
-                    .map(|((interface, _), neighbour)| (interface, neighbour))?;
-                let via = neighbour.address?;
-                let destination = self.decoded.get(&r.to)?;
-                Some(
-                    destination
-                        .addresses
-                        .iter()
-                        .map(move |&address| RouteEntry {
-                            destination: address,
-                            via,
-                            interface: interface.clone(),
-                        }),
-                )
-            })
-            .flatten()
-            .collect();
+                    .find(|link| link.cable && link.hop.via == destination);
+                let hop = &own_cable.unwrap_or(best).hop;
+                routes.push(RouteEntry {
+                    destination,
+                    via: hop.via,
+                    interface: hop.interface.clone(),
+                });
+            }
+        }
+        // A gateway is itself reached through the route to its address, so those come first.
+        routes.sort_by_key(|route| !route.is_on_link());
         DesiredRouting {
             forwarding: routing.forwarders.contains(&self.machine),
             routes,

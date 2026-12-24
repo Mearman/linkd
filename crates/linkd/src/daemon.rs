@@ -486,6 +486,15 @@ pub(crate) mod tests {
         )
     }
 
+    /// The route to a neighbour's own address on the cable it belongs to.
+    fn on_link(address: Ipv4Addr, interface: &str) -> RouteEntry {
+        RouteEntry {
+            destination: address,
+            via: address,
+            interface: interface.into(),
+        }
+    }
+
     #[test]
     fn an_end_machine_routes_to_a_far_machine_through_its_neighbour_and_does_not_forward() {
         let mut d = daemon(vec![Sample::Reached { mbps: 10_000 }]);
@@ -504,11 +513,14 @@ pub(crate) mod tests {
         d.tick().unwrap();
         assert_eq!(
             d.backend.inventory.routes,
-            vec![RouteEntry {
-                destination: Ipv4Addr::new(169, 254, 2, 9),
-                via: Ipv4Addr::new(169, 254, 1, 2),
-                interface: "bridge0".into(),
-            }]
+            [
+                on_link(Ipv4Addr::new(169, 254, 1, 2), "bridge0"),
+                RouteEntry {
+                    destination: Ipv4Addr::new(169, 254, 2, 9),
+                    via: Ipv4Addr::new(169, 254, 1, 2),
+                    interface: "bridge0".into(),
+                }
+            ]
         );
         assert!(!d.backend.inventory.forwarding, "A is an end of the line");
         let before = d.backend.applied.len();
@@ -650,19 +662,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cables_that_measured_a_gain_carry_the_relayed_traffic_as_one_spread_route() {
+    fn cables_that_measured_a_gain_carry_the_traffic_to_the_peer_and_through_it() {
         let mut d = spread_daemon(true, Some(gain()));
         let spread = &d.backend.inventory.spread;
-        assert_eq!(spread.len(), 1);
-        assert_eq!(spread[0].destination, Ipv4Addr::new(169, 254, 2, 9));
         assert_eq!(
-            spread[0]
-                .hops
-                .iter()
-                .map(|h| h.interface.as_str())
-                .collect::<Vec<_>>(),
-            ["bridge0", "enx1"]
+            spread.iter().map(|r| r.destination).collect::<Vec<_>>(),
+            [
+                Ipv4Addr::new(169, 254, 1, 2),
+                Ipv4Addr::new(169, 254, 7, 2),
+                Ipv4Addr::new(169, 254, 2, 9)
+            ],
+            "both of B's own addresses, then C's behind it"
         );
+        for route in spread {
+            assert_eq!(
+                route
+                    .hops
+                    .iter()
+                    .map(|h| h.interface.as_str())
+                    .collect::<Vec<_>>(),
+                ["bridge0", "enx1"]
+            );
+        }
         assert!(d.backend.inventory.routes.is_empty());
         let before = d.backend.applied.len();
         d.tick().unwrap();
@@ -681,7 +702,20 @@ pub(crate) mod tests {
         };
         let d = spread_daemon(true, Some(flat));
         assert!(d.backend.inventory.spread.is_empty());
-        assert_eq!(d.backend.inventory.routes.len(), 1);
+        assert_eq!(d.backend.inventory.routes, one_path_each());
+    }
+
+    /// B's addresses each on their own cable, and C through the first cable.
+    fn one_path_each() -> [RouteEntry; 3] {
+        [
+            on_link(Ipv4Addr::new(169, 254, 1, 2), "bridge0"),
+            on_link(Ipv4Addr::new(169, 254, 7, 2), "enx1"),
+            RouteEntry {
+                destination: Ipv4Addr::new(169, 254, 2, 9),
+                via: Ipv4Addr::new(169, 254, 1, 2),
+                interface: "bridge0".into(),
+            },
+        ]
     }
 
     #[test]
@@ -695,7 +729,7 @@ pub(crate) mod tests {
         );
         let d = spread_daemon(false, Some(gain()));
         assert!(d.backend.inventory.spread.is_empty());
-        assert_eq!(d.backend.inventory.routes.len(), 1);
+        assert_eq!(d.backend.inventory.routes, one_path_each());
     }
 
     #[test]
@@ -704,8 +738,8 @@ pub(crate) mod tests {
         d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
         d.tick().unwrap();
         assert!(d.backend.inventory.spread.is_empty());
-        assert_eq!(d.backend.inventory.routes.len(), 1);
-        assert_eq!(d.backend.inventory.routes[0].interface, "bridge0");
+        let [b, _, c] = one_path_each();
+        assert_eq!(d.backend.inventory.routes, [b, c]);
     }
 
     #[test]

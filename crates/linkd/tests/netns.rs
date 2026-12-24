@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const LINKD: &str = env!("CARGO_BIN_EXE_linkd");
 const SEED_A: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const SEED_B: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+const SEED_C: &str = "0303030303030303030303030303030303030303030303030303030303030303";
 /// How long a daemon gets to reach the state the test is waiting for. The daemons tick every
 /// `TICK_MS`, so this is many ticks, and a failure prints what the daemon last reported.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -111,18 +112,21 @@ fn config(
     seed_file: &Path,
     status: &Path,
     interfaces: &[&str],
-    peer: Option<(&str, &str)>,
+    peers: &[(&str, &str)],
+    extra: &str,
 ) -> String {
     let links: Vec<String> = interfaces
         .iter()
         .map(|i| format!(r#"{{"interface":"{i}","medium":"direct_ethernet"}}"#))
         .collect();
-    let peers = peer
+    let peers: Vec<String> = peers
+        .iter()
         .map(|(name, key)| format!(r#"{{"machine":"{name}","public_key":"{key}"}}"#))
-        .unwrap_or_default();
+        .collect();
     format!(
-        r#"{{"machine":"{machine}","signing_key_file":"{}","peers":[{peers}],"tick_ms":{TICK_MS},"status_file":"{}","links":[{}]}}"#,
+        r#"{{"machine":"{machine}","signing_key_file":"{}","peers":[{}],"tick_ms":{TICK_MS},"status_file":"{}","links":[{}]{extra}}}"#,
         seed_file.display(),
+        peers.join(","),
         status.display(),
         links.join(",")
     )
@@ -188,7 +192,7 @@ fn each_daemon_hears_its_peer_on_the_cabled_interfaces_and_no_other() {
         let bare = directory.join(format!("bare-{tag}.json"));
         fs::write(
             &bare,
-            config(machine, &seed_file, &directory.join("unused"), &[], None),
+            config(machine, &seed_file, &directory.join("unused"), &[], &[], ""),
         )
         .unwrap();
         keys.push(public_key(&bare));
@@ -209,7 +213,8 @@ fn each_daemon_hears_its_peer_on_the_cabled_interfaces_and_no_other() {
                 &directory.join(format!("seed-{tag}")),
                 &status,
                 &interfaces,
-                Some((other.0, &keys[1 - index])),
+                &[(other.0, &keys[1 - index])],
+                "",
             ),
         )
         .unwrap();
@@ -249,4 +254,235 @@ fn each_daemon_hears_its_peer_on_the_cabled_interfaces_and_no_other() {
     run(&["ip", "-n", a, "link", "del", "cab1a"]);
     lab.daemons[0].expect_neighbours(&[]);
     lab.daemons[1].expect_neighbours(&[]);
+}
+
+/// The routes the namespace holds that linkd installed, as `ip` prints them.
+fn owned_routes(namespace: &str) -> Vec<serde_json::Value> {
+    serde_json::from_str(&run(&[
+        "ip", "-n", namespace, "-j", "route", "show", "proto", "99",
+    ]))
+    .unwrap()
+}
+
+/// The next hops of a multipath route, as (device, gateway) sorted.
+fn nexthops(route: &serde_json::Value) -> Vec<(String, String)> {
+    let mut hops: Vec<(String, String)> = route["nexthops"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|h| {
+                    (
+                        h["dev"].as_str().unwrap().to_owned(),
+                        h["gateway"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    hops.sort();
+    hops
+}
+
+/// The IPv4 address of an interface, which linkd assigned.
+fn address_of(namespace: &str, interface: &str) -> String {
+    let addrs: Vec<serde_json::Value> = serde_json::from_str(&run(&[
+        "ip", "-n", namespace, "-j", "addr", "show", "dev", interface,
+    ]))
+    .unwrap();
+    addrs[0]["addr_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["family"] == "inet")
+        .and_then(|i| i["local"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+fn wait_for(what: &str, lab: &Lab, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < DEADLINE {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let logs: Vec<String> = lab
+        .daemons
+        .iter()
+        .map(|d| {
+            format!(
+                "{}:\n{}",
+                d.machine,
+                fs::read_to_string(&d.log).unwrap_or_default()
+            )
+        })
+        .collect();
+    panic!("timed out waiting for {what}; logs:\n{}", logs.join("\n"));
+}
+
+#[test]
+#[ignore = "needs root, ip and unshare; creates network namespaces"]
+fn a_peer_whose_cables_measured_a_gain_is_reached_through_one_multipath_route() {
+    assert_eq!(
+        run(&["id", "-u"]).trim(),
+        "0",
+        "this test configures network namespaces and needs root"
+    );
+    let id = std::process::id();
+    let directory = std::env::temp_dir().join(format!("linkd-netns-spread-{id}"));
+    fs::create_dir_all(&directory).unwrap();
+    let names = [
+        format!("linkd-s{id}-a"),
+        format!("linkd-s{id}-b"),
+        format!("linkd-s{id}-c"),
+    ];
+    let mut lab = Lab {
+        directory: directory.clone(),
+        namespaces: names.to_vec(),
+        daemons: Vec::new(),
+    };
+    for name in &names {
+        run(&["ip", "netns", "add", name]);
+    }
+    let [a, b, c] = &names;
+
+    // A and B share two cables; B and C share one. A reaches C only through B.
+    for (left, right, pair) in [(a, b, "cab0"), (a, b, "cab1"), (b, c, "cab2")] {
+        run(&[
+            "ip",
+            "-n",
+            left,
+            "link",
+            "add",
+            &format!("{pair}l"),
+            "type",
+            "veth",
+            "peer",
+            "name",
+            &format!("{pair}r"),
+            "netns",
+            right,
+        ]);
+        run(&["ip", "-n", left, "link", "set", &format!("{pair}l"), "up"]);
+        run(&["ip", "-n", right, "link", "set", &format!("{pair}r"), "up"]);
+    }
+    run(&["mkdir", "-p", "/var/lib/linkd"]);
+
+    // What `linkctl measure bundle` records for B: the two cables carried more together than one.
+    let measurements = directory.join("measurements.json");
+    fs::write(
+        &measurements,
+        r#"{"B":{"alone":[10000,10000],"together":19000}}"#,
+    )
+    .unwrap();
+
+    let machines = [
+        ("A", SEED_A, a, "a", vec!["cab0l", "cab1l"]),
+        ("B", SEED_B, b, "b", vec!["cab0r", "cab1r", "cab2l"]),
+        ("C", SEED_C, c, "c", vec!["cab2r"]),
+    ];
+    let mut keys = Vec::new();
+    for (machine, seed, _, tag, _) in &machines {
+        let seed_file = directory.join(format!("seed-{tag}"));
+        fs::write(&seed_file, seed).unwrap();
+        let bare = directory.join(format!("bare-{tag}.json"));
+        fs::write(
+            &bare,
+            config(machine, &seed_file, &directory.join("unused"), &[], &[], ""),
+        )
+        .unwrap();
+        keys.push(public_key(&bare));
+    }
+    for (index, (machine, _, namespace, tag, interfaces)) in machines.iter().enumerate() {
+        let peers: Vec<(&str, &str)> = machines
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(other, m)| (m.0, keys[other].as_str()))
+            .collect();
+        let status = directory.join(format!("status-{tag}.json"));
+        let path = directory.join(format!("config-{tag}.json"));
+        let extra = if *machine == "A" {
+            format!(r#","measurements_file":"{}""#, measurements.display())
+        } else {
+            String::new()
+        };
+        let interfaces: Vec<&str> = interfaces.iter().copied().collect();
+        fs::write(
+            &path,
+            config(
+                machine,
+                &directory.join(format!("seed-{tag}")),
+                &status,
+                &interfaces,
+                &peers,
+                &extra,
+            ),
+        )
+        .unwrap();
+        let log = directory.join(format!("log-{tag}"));
+        let child = Command::new("ip")
+            .args(["netns", "exec", namespace, "unshare", "-m", "sh", "-c"])
+            .arg(r#"mount -t tmpfs tmpfs /var/lib/linkd && exec "$0" "$@""#)
+            .arg(LINKD)
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        lab.daemons.push(Daemon {
+            machine,
+            status,
+            log,
+            child,
+        });
+    }
+
+    // A holds one multipath route to C: a next hop through each cable to B, B's address on each.
+    let multipath = || owned_routes(a).into_iter().find(|r| nexthops(r).len() == 2);
+    wait_for("A's multipath route to C", &lab, || multipath().is_some());
+    let route = multipath().unwrap();
+    let mut expected = vec![
+        ("cab0l".to_owned(), address_of(b, "cab0r")),
+        ("cab1l".to_owned(), address_of(b, "cab1r")),
+    ];
+    expected.sort();
+    assert_eq!(nexthops(&route), expected);
+    assert_eq!(
+        route["dst"].as_str().unwrap(),
+        address_of(c, "cab2r"),
+        "the multipath route leads to C's address"
+    );
+    assert_eq!(
+        run(&[
+            "ip",
+            "netns",
+            "exec",
+            a,
+            "sysctl",
+            "-n",
+            "net.ipv4.fib_multipath_hash_policy"
+        ])
+        .trim(),
+        "1",
+        "flows are hashed on their ports, or every flow to C would take one next hop"
+    );
+
+    // Later rounds find it already in place, so it is not replaced or duplicated.
+    std::thread::sleep(Duration::from_secs(2));
+    let routes = owned_routes(a);
+    assert_eq!(routes.iter().filter(|r| nexthops(r).len() == 2).count(), 1);
+    assert_eq!(routes.len(), 1, "no stray single route to C beside it");
+
+    // With one cable gone the route to C goes through the other, as an ordinary route.
+    run(&["ip", "-n", a, "link", "del", "cab0l"]);
+    wait_for(
+        "A's single route to C through the remaining cable",
+        &lab,
+        || {
+            let routes = owned_routes(a);
+            routes.len() == 1 && nexthops(&routes[0]).is_empty() && routes[0]["dev"] == "cab1l"
+        },
+    );
 }

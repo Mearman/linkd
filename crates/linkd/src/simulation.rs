@@ -483,6 +483,54 @@ fn a_route_through_a_neighbour_never_uses_a_cable_that_is_down() {
 }
 
 #[test]
+fn traffic_through_a_pair_is_spread_over_every_up_cable_only_when_marked() {
+    let mut net = parallel_cables();
+    assert!(
+        net.nodes["A"].desired_routing().spread.is_empty(),
+        "nothing is spread until a measurement says so"
+    );
+    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    let desired = net.nodes["A"].desired_routing();
+    assert_eq!(desired.spread.len(), 1);
+    let route = &desired.spread[0];
+    assert_eq!(route.destination, address("C", 2));
+    assert_eq!(
+        route
+            .hops
+            .iter()
+            .map(|h| h.interface.as_str())
+            .collect::<Vec<_>>(),
+        ["if0", "if1"]
+    );
+    assert_eq!(route.hops[0].via, address("B", 0));
+    assert_eq!(route.hops[1].via, address("B", 1));
+    assert!(
+        desired
+            .routes
+            .iter()
+            .all(|r| r.destination != address("C", 2)),
+        "a destination is either spread or single, never both"
+    );
+}
+
+#[test]
+fn a_spread_peer_with_one_cable_left_falls_back_to_a_single_route() {
+    let mut net = parallel_cables();
+    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    net.measure(4, true, 500);
+    net.measure(0, false, 1);
+    let desired = net.nodes["A"].desired_routing();
+    assert!(desired.spread.is_empty());
+    let to_c: Vec<_> = desired
+        .routes
+        .iter()
+        .filter(|r| r.destination == address("C", 2))
+        .collect();
+    assert_eq!(to_c.len(), 1);
+    assert_eq!(to_c[0].interface, "if1");
+}
+
+#[test]
 fn two_cables_between_a_pair_do_not_echo_adverts_forever() {
     let mut net = Net::new(&["A", "B"]);
     let first = net.connect(&["A", "B"]);

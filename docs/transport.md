@@ -10,11 +10,15 @@ A link over a LAN costs `LAN_COST` (`link-core::probe`) more than its measured c
 
 Not covered: discovery where multicast is blocked (some Wi-Fi access points), which would need a configured peer address and an IPv4 socket, and an older relay that predates this, which treats a LAN pair as directly linked and stops forwarding for it. Whether two real hosts find each other on a real LAN or Wi-Fi is a hardware check (`docs/hardware-verification.md`).
 
+## Parallel cables
+
+Two cables between one pair count at the cheaper one when routes are computed, so a second cable never hides the first. Whether traffic relayed through a pair is spread over both is decided by a measurement, never assumed: `linkctl measure bundle` records what each cable carried alone and what both carried together (`link-measure`), the daemon reads that file at start (`measurements_file`), and `link_core::bundle::decide` spreads only when both together carried at least `MIN_GAIN_PERCENT` more than the best cable alone. A spread peer gets one multipath route per relayed destination, with a next hop per up cable that has an address, and falls back to an ordinary route when fewer than two cables are up. Only the Linux backend installs it (`ip route replace ... nexthop ...` tagged with linkd's route protocol, and the kernel's layer 4 multipath hash policy so flows differ by port, restored through the journal); macOS and Windows never receive one.
+
 ## What is tested
 
 The index parsers, including the real `ifconfig` format, and the attribution rules, on loopback without leaving the host. The runtime loop above it is tested with an in-memory cable.
 
-`crates/linkd/tests/netns.rs` runs two real `linkd` processes in Linux network namespaces joined by two virtual Ethernet pairs the daemons are configured to treat as direct links (`links` in the configuration), with a third pair they are not told about. It asserts, from each daemon's published status file, that each lists the other on exactly the two declared interfaces and never on the third, and that unplugging one pair leaves exactly the other. The CI job `netns` runs it as root. That is the kernel's multicast delivery and source scope ids under the real transport, on Linux, over virtual links.
+`crates/linkd/tests/netns.rs` runs two real `linkd` processes in Linux network namespaces joined by two virtual Ethernet pairs the daemons are configured to treat as direct links (`links` in the configuration), with a third pair they are not told about. It asserts, from each daemon's published status file, that each lists the other on exactly the two declared interfaces and never on the third, and that unplugging one pair leaves exactly the other. The CI job `netns` runs it as root. That is the kernel's multicast delivery and source scope ids under the real transport, on Linux, over virtual links. A second test runs three daemons, two cables between the first pair and one between the second pair, with a measurement saying the pair gains from both cables: it asserts the first daemon's kernel holds one multipath route to the third machine's address with a next hop per cable, that the hash policy was set, that later rounds leave it alone, and that unplugging one cable turns it into an ordinary route.
 
 ## What is not shown
 

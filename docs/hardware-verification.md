@@ -17,7 +17,7 @@ Every step that starts `linkd` needs a config file. It names this machine, the f
 }
 ```
 
-Optional keys: `status_file` (where the daemon publishes its status for tools on the host, with a standard path per operating system) and `links` (interfaces to treat as direct links, each `{"interface": "...", "medium": "thunderbolt|usb_ncm|lan|direct_ethernet"}`).
+Optional keys: `status_file` (where the daemon publishes its status for tools on the host, with a standard path per operating system), `lan_discovery`, `measurements_file` (see "Parallel cables") and `links` (interfaces to treat as direct links, each `{"interface": "...", "medium": "thunderbolt|usb_ncm|lan|direct_ethernet"}`).
 
 Create the seed with `openssl rand -hex 32 > /etc/linkd/seed` under `umask 077`, write the config without peers, run `linkd pubkey config.json` on each host, then add each host's key to the others' configs.
 
@@ -98,3 +98,20 @@ sudo linkd /path/to/config.json
 
 Each host's status file should list the other as a neighbour on the LAN or Wi-Fi interface, with a cost above one million. Then cable the two hosts and check that the cabled interface appears with a low cost and the route to the peer's cable address goes over the cable, and unplug it to check that the route returns to the LAN. `lan/` holds the inputs each backend read; for Windows, `physical-media-type.txt` shows whether the Wi-Fi adapter prints `Native 802.11`, which the backend assumes.
 
+## Parallel cables
+
+On two hosts joined by two separate cables (two Thunderbolt cables to separate ports, or two USB adapters), and a third host cabled to the second, so that the first reaches it through the second. Whether two cables carry more together than one depends on the hardware: two NCM interfaces a Mac gave a Spark carried no more together than one, so the daemon spreads nothing until a measurement shows a gain.
+
+On the far host of the pair run `linkctl measure serve`. On the near host, with each cable's far end given by its IPv6 link-local address and numeric scope id (`ip -6 neigh` or `ndp -an` lists them), measure each cable alone and then both at once, which records the result in the file the daemon reads:
+
+```sh
+linkctl measure bundle /etc/linkd/measurements.json host-b 2000 '[fe80::1%3]:41644' '[fe80::1%4]:41644'
+```
+
+The output gives each cable's Mbit/s alone, both together, and the decision (`Spread` when together is at least 25 percent above the best single cable). Set `"measurements_file": "/etc/linkd/measurements.json"` in the near host's config and restart `linkd`. Then:
+
+```sh
+ip route show proto 99    # Linux: one route to the third host with a nexthop per cable
+```
+
+Run a few parallel TCP streams from the near host to the third and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. `linkd` spreads only on Linux: macOS routes a destination through one gateway and Windows is not given spread routes, so on those hosts the measurement is recorded and ignored. Spreading applies to traffic relayed through the pair, not to traffic addressed to the peer's own cable address, which uses the one cable that address belongs to. Whether real cables gain from it is what this run decides.

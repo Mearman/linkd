@@ -15,6 +15,7 @@ use linkd::udp::linux_index;
 #[cfg(target_os = "macos")]
 use linkd::udp::macos_index;
 use linkd::udp::{InterfaceIndex, UdpTransport};
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -98,8 +99,13 @@ fn start() -> Result<(), String> {
 
     let backend = Declared::new(backend, config.links.clone());
     let transport = UdpTransport::open(HostIndex(Host)).map_err(|e| format!("transport: {e}"))?;
+    let measurements = match &config.measurements_file {
+        Some(file) => link_measure::parse(&host.read(file).ok_or(format!("{file}: cannot read"))?)?,
+        None => BTreeMap::new(),
+    };
     let daemon = Daemon::new(node, backend, CarrierProber::default())
-        .with_lan_discovery(config.lan_discovery);
+        .with_lan_discovery(config.lan_discovery)
+        .with_measurements(measurements);
     let mut runtime = Runtime::new(daemon, transport, Monotonic(Instant::now()), config.tick_ms);
     let mut reported = Vec::new();
     let mut published = None;

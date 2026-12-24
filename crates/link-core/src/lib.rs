@@ -3,6 +3,7 @@
 //! The planner maps an [`Inventory`] (what a backend observed) to a [`Plan`] (actions to apply and
 //! diagnoses to report). It performs no I/O, so every rule is testable from captured states.
 
+pub mod bundle;
 pub mod journal;
 pub mod probe;
 pub mod reconcile;
@@ -88,12 +89,31 @@ pub struct RouteEntry {
     pub interface: String,
 }
 
+/// One next hop of a route: the neighbour's address on a link and the interface it is reached by.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NextHop {
+    pub via: Ipv4Addr,
+    pub interface: String,
+}
+
+/// A host route that spreads flows over several next hops, one per parallel link to the same
+/// neighbour. It exists only where a measurement showed the links carry more together than one
+/// alone (see [`bundle`]); every other route has a single next hop and is a [`RouteEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpreadRoute {
+    pub destination: Ipv4Addr,
+    /// At least two next hops, sorted, so equal routes compare equal.
+    pub hops: Vec<NextHop>,
+}
+
 /// The routing state a node wants on its host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesiredRouting {
     /// Whether this machine relays traffic for others, so only computed relays forward.
     pub forwarding: bool,
     pub routes: Vec<RouteEntry>,
+    /// Routes that spread flows over parallel links; empty on a host that cannot.
+    pub spread: Vec<SpreadRoute>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,6 +125,8 @@ pub struct Inventory {
     pub forwarding: bool,
     /// The routes linkd owns on the host; routes it did not install are never listed.
     pub routes: Vec<RouteEntry>,
+    /// The spread routes linkd owns on the host.
+    pub spread: Vec<SpreadRoute>,
     /// Peer devices the backend can see on a port but that expose no network function, typically
     /// because macOS is waiting for the user to approve the accessory.
     pub blocked_accessories: Vec<String>,
@@ -127,6 +149,8 @@ pub enum Action {
     },
     AddRoute(RouteEntry),
     RemoveRoute(RouteEntry),
+    AddSpreadRoute(SpreadRoute),
+    RemoveSpreadRoute(SpreadRoute),
 }
 
 /// Actions that bring the host's forwarding flag and linkd-owned routes to the desired state.
@@ -153,9 +177,19 @@ pub fn plan_routing_with_ownership(
             actions.push(Action::RemoveRoute(route.clone()));
         }
     }
+    for route in &inventory.spread {
+        if !desired.spread.contains(route) {
+            actions.push(Action::RemoveSpreadRoute(route.clone()));
+        }
+    }
     for route in &desired.routes {
         if !inventory.routes.contains(route) {
             actions.push(Action::AddRoute(route.clone()));
+        }
+    }
+    for route in &desired.spread {
+        if !inventory.spread.contains(route) {
+            actions.push(Action::AddSpreadRoute(route.clone()));
         }
     }
     actions

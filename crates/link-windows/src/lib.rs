@@ -413,6 +413,10 @@ impl<S: System> Backend for WindowsBackend<S> {
                 ))?;
                 Ok(undo)
             }
+            Action::AddSpreadRoute(_) | Action::RemoveSpreadRoute(_) => Err(BackendError(
+                "Windows is not given spread routes: it cannot be told to hash flows over equal routes"
+                    .into(),
+            )),
             Action::MarkUnmanaged { interface } => Err(BackendError(format!(
                 "Windows has no network manager to leave {interface} alone"
             ))),
@@ -544,6 +548,7 @@ mod tests {
                 via: Ipv4Addr::new(169, 254, 1, 1),
                 interface: "Ethernet 3".into(),
             }],
+            ..DesiredRouting::default()
         };
         reconcile_routing(&mut backend, &desired).unwrap();
         let ran = backend.system.ran.join("\n");

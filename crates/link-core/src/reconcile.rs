@@ -25,6 +25,12 @@ pub trait Backend {
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {
         Ok(Vec::new())
     }
+
+    /// Whether this host can spread flows over parallel links to one neighbour. A host that
+    /// cannot is never given a spread route, and measures nothing worth spreading.
+    fn can_spread(&self) -> bool {
+        false
+    }
 }
 
 /// One input a backend reads from its host, named for the file a capture stores it in.
@@ -164,6 +170,8 @@ mod tests {
                 Action::SetForwarding { enabled } => self.inventory.forwarding = *enabled,
                 Action::AddRoute(route) => self.inventory.routes.push(route.clone()),
                 Action::RemoveRoute(route) => self.inventory.routes.retain(|r| r != route),
+                Action::AddSpreadRoute(route) => self.inventory.spread.push(route.clone()),
+                Action::RemoveSpreadRoute(route) => self.inventory.spread.retain(|r| r != route),
             }
             Ok(Undo {
                 action: action.clone(),
@@ -228,6 +236,7 @@ mod tests {
         let desired = DesiredRouting {
             forwarding: true,
             routes: vec![route(1), route(2)],
+            ..DesiredRouting::default()
         };
         assert_eq!(
             reconcile_routing(&mut fake, &desired)
@@ -245,6 +254,61 @@ mod tests {
         );
     }
 
+    fn spread(last: u8) -> crate::SpreadRoute {
+        crate::SpreadRoute {
+            destination: Ipv4Addr::new(192, 0, 2, last),
+            hops: ["cab0", "cab1"]
+                .iter()
+                .enumerate()
+                .map(|(n, interface)| crate::NextHop {
+                    via: Ipv4Addr::new(169, 254, u8::try_from(n).unwrap() + 1, 2),
+                    interface: (*interface).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn spread_routes_converge_are_replaced_and_removed_then_stay_put() {
+        let mut fake = Fake {
+            inventory: Inventory::default(),
+            fail_apply: false,
+        };
+        let desired = DesiredRouting {
+            spread: vec![spread(1), spread(2)],
+            ..DesiredRouting::default()
+        };
+        assert_eq!(
+            reconcile_routing(&mut fake, &desired)
+                .unwrap()
+                .applied
+                .len(),
+            2
+        );
+        assert_eq!(fake.inventory.spread, desired.spread);
+        assert!(
+            reconcile_routing(&mut fake, &desired)
+                .unwrap()
+                .applied
+                .is_empty()
+        );
+        let fewer = DesiredRouting {
+            spread: vec![spread(2)],
+            ..DesiredRouting::default()
+        };
+        let outcome = reconcile_routing(&mut fake, &fewer).unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(fake.inventory.spread, vec![spread(2)]);
+        assert!(
+            reconcile_routing(&mut fake, &DesiredRouting::default())
+                .unwrap()
+                .applied
+                .len()
+                == 1
+        );
+        assert!(fake.inventory.spread.is_empty());
+    }
+
     #[test]
     fn a_stale_route_is_removed_and_forwarding_is_switched_off_when_no_longer_a_relay() {
         let mut fake = Fake {
@@ -258,6 +322,7 @@ mod tests {
         let desired = DesiredRouting {
             forwarding: false,
             routes: vec![route(2)],
+            ..DesiredRouting::default()
         };
         let outcome = reconcile_routing(&mut fake, &desired).unwrap();
         assert_eq!(outcome.applied.len(), 2);
@@ -290,7 +355,7 @@ mod tests {
         };
         let desired = DesiredRouting {
             forwarding: false,
-            routes: Vec::new(),
+            ..DesiredRouting::default()
         };
         let outcome = reconcile_routing_with_ownership(&mut fake, &desired, false).unwrap();
         assert_eq!(outcome.applied.len(), 1);

@@ -10,6 +10,10 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("notify") {
         return notify(&args[1..], &mut host);
     }
+    if args.first().map(String::as_str) == Some("measure") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        return report(linkctl::measure::run(&rest, &mut host));
+    }
 
     #[cfg(target_os = "macos")]
     let (mut backend, journal_path) = (link_macos::MacBackend::new(Host), link_macos::JOURNAL_PATH);

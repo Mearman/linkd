@@ -473,6 +473,9 @@ impl<S: System> Backend for MacBackend<S> {
                 self.run(&["route", "-n", "delete", "-host", &destination])?;
                 Ok(undo)
             }
+            Action::AddSpreadRoute(_) | Action::RemoveSpreadRoute(_) => Err(BackendError(
+                "macOS routes a destination through one gateway, so it cannot spread flows".into(),
+            )),
             Action::MarkUnmanaged { interface } => Err(BackendError(format!(
                 "macOS has no network manager to leave {interface} alone"
             ))),
@@ -663,6 +666,7 @@ mod tests {
                 via: Ipv4Addr::new(169, 254, 1, 1),
                 interface: "bridge0".into(),
             }],
+            ..DesiredRouting::default()
         };
         reconcile_routing(&mut backend, &desired).unwrap();
         let ran = &backend.system.ran;

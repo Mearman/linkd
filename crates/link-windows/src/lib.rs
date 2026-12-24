@@ -27,16 +27,18 @@ fn powershell(script: &str) -> Vec<String> {
 }
 
 /// The queries the inventory runs, shared with the capture so a capture is the inventory's exact input.
-const QUERY_ADAPTERS: &str = "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType";
-const QUERY_ADDRESSES: &str = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin";
+///
+/// `ConvertTo-Json` prints an enumeration as its number and a property an adapter lacks as null, so
+/// the queries turn every such property into the text PowerShell shows for it.
+const QUERY_ADAPTERS: &str = "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,@{n='LinkSpeed';e={[string]$_.LinkSpeed}},@{n='PhysicalMediaType';e={[string]$_.PhysicalMediaType}}";
+const QUERY_ADDRESSES: &str = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,@{n='PrefixOrigin';e={[string]$_.PrefixOrigin}}";
 const QUERY_DEFAULT_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
 /// The metric linkd gives its routes, which marks them as its own: Windows records no owner, and it
 /// keeps host routes of the same shape for the host's own addresses. A host route is always the
 /// longest match, so its metric decides nothing else.
 const ROUTE_METRIC: u32 = 99;
 const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.RouteMetric -eq 99 } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
-const QUERY_IP_INTERFACES: &str =
-    "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding";
+const QUERY_IP_INTERFACES: &str = "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,@{n='Forwarding';e={[string]$_.Forwarding}}";
 
 /// Wraps a pipeline so its result is always a JSON array, even for zero or one items.
 fn json_array(pipeline: &str) -> String {

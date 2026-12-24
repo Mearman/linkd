@@ -30,7 +30,11 @@ fn powershell(script: &str) -> Vec<String> {
 const QUERY_ADAPTERS: &str = "Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,Status,LinkSpeed,PhysicalMediaType";
 const QUERY_ADDRESSES: &str = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength,PrefixOrigin";
 const QUERY_DEFAULT_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
-const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and ($_.NextHop -like '169.254.*' -or $_.DestinationPrefix -like '169.254.*') } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
+/// The metric linkd gives its routes, which marks them as its own: Windows records no owner, and it
+/// keeps host routes of the same shape for the host's own addresses. A host route is always the
+/// longest match, so its metric decides nothing else.
+const ROUTE_METRIC: u32 = 99;
+const QUERY_OWNED_ROUTES: &str = "Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '*/32' -and $_.RouteMetric -eq 99 } | Select-Object DestinationPrefix,NextHop,InterfaceIndex";
 const QUERY_IP_INTERFACES: &str =
     "Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,Forwarding";
 
@@ -153,6 +157,20 @@ fn quoted(name: &str) -> Result<String, BackendError> {
         )));
     }
     Ok(format!("'{name}'"))
+}
+
+/// The command that installs a route on an adapter, whose name is already quoted. A neighbour's own
+/// address is on the link, which Windows writes as the unspecified next hop.
+fn new_route(route: &RouteEntry, alias: &str) -> String {
+    let next_hop = if route.is_on_link() {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        route.via
+    };
+    format!(
+        "New-NetRoute -DestinationPrefix {}/32 -NextHop {next_hop} -InterfaceAlias {alias} -RouteMetric {ROUTE_METRIC} -PolicyStore ActiveStore",
+        route.destination
+    )
 }
 
 /// The interface index of an adapter by name.
@@ -286,9 +304,16 @@ impl<S: System> Backend for WindowsBackend<S> {
         let owned = routes
             .iter()
             .filter_map(|r| {
+                let destination = r.destination.trim_end_matches("/32").parse().ok()?;
+                let next_hop: Ipv4Addr = r.next_hop.parse().ok()?;
                 Some(RouteEntry {
-                    destination: r.destination.trim_end_matches("/32").parse().ok()?,
-                    via: r.next_hop.parse().ok()?,
+                    destination,
+                    // Windows writes "no gateway" as the unspecified address.
+                    via: if next_hop.is_unspecified() {
+                        destination
+                    } else {
+                        next_hop
+                    },
                     interface: name_of(r.index)?,
                 })
             })
@@ -391,10 +416,7 @@ impl<S: System> Backend for WindowsBackend<S> {
                     ))],
                 };
                 self.journal(&undo)?;
-                self.change(&format!(
-                    "New-NetRoute -DestinationPrefix {prefix} -NextHop {} -InterfaceAlias {alias} -PolicyStore ActiveStore",
-                    route.via
-                ))?;
+                self.change(&new_route(route, &alias))?;
                 Ok(undo)
             }
             Action::RemoveRoute(route) => {
@@ -402,10 +424,7 @@ impl<S: System> Backend for WindowsBackend<S> {
                 let prefix = format!("{}/32", route.destination);
                 let undo = Undo {
                     action: action.clone(),
-                    steps: vec![powershell(&format!(
-                        "New-NetRoute -DestinationPrefix {prefix} -NextHop {} -InterfaceAlias {alias} -PolicyStore ActiveStore",
-                        route.via
-                    ))],
+                    steps: vec![powershell(&new_route(route, &alias))],
                 };
                 self.journal(&undo)?;
                 self.change(&format!(
@@ -667,9 +686,42 @@ mod tests {
     }
 
     #[test]
-    fn the_owned_route_query_takes_a_route_over_a_lan_gateway_to_a_link_local_destination() {
-        assert!(QUERY_OWNED_ROUTES.contains("$_.DestinationPrefix -like '169.254.*'"));
-        assert!(QUERY_OWNED_ROUTES.contains("$_.NextHop -like '169.254.*'"));
+    fn a_route_is_installed_with_the_metric_that_the_owned_route_query_selects() {
+        let through = RouteEntry {
+            destination: Ipv4Addr::new(169, 254, 9, 3),
+            via: Ipv4Addr::new(192, 0, 2, 8),
+            interface: "Ethernet 3".into(),
+        };
+        assert_eq!(
+            new_route(&through, "'Ethernet 3'"),
+            format!(
+                "New-NetRoute -DestinationPrefix 169.254.9.3/32 -NextHop 192.0.2.8 -InterfaceAlias 'Ethernet 3' -RouteMetric {ROUTE_METRIC} -PolicyStore ActiveStore"
+            )
+        );
+        assert!(QUERY_OWNED_ROUTES.contains(&format!("$_.RouteMetric -eq {ROUTE_METRIC} ")));
+    }
+
+    #[test]
+    fn a_neighbours_own_address_is_routed_on_the_link_with_no_gateway() {
+        let own = RouteEntry {
+            destination: Ipv4Addr::new(169, 254, 1, 1),
+            via: Ipv4Addr::new(169, 254, 1, 1),
+            interface: "Ethernet 3".into(),
+        };
+        let mut fake = Fake::new();
+        fake.owned =
+            r#"[{"DestinationPrefix":"169.254.1.1/32","NextHop":"0.0.0.0","InterfaceIndex":9}]"#
+                .into();
+        let mut backend = WindowsBackend::new(fake);
+        assert_eq!(backend.inventory().unwrap().routes, vec![own.clone()]);
+        backend.apply(&Action::AddRoute(own)).unwrap();
+        assert!(
+            backend
+                .system
+                .ran
+                .join("\n")
+                .contains("-DestinationPrefix 169.254.1.1/32 -NextHop 0.0.0.0 ")
+        );
     }
 
     #[test]

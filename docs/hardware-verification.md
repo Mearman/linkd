@@ -69,7 +69,7 @@ sudo linkd /path/to/config.json
 linkctl capture after
 ```
 
-Compare `ip-addr.json` and `nm-active` between the two directories (`diff -r before after`), and watch whether the link-local address stays through a transfer while NetworkManager retries the lease.
+Expect the peer as a neighbour before the move. After it, once linkd has heard no peer for a minute at the default tick interval, expect a lease on the NIC, no link-local address of linkd's, and no `90-linkd-*.conf` in `/etc/NetworkManager/conf.d`; `diff -r before after` shows the addresses (`ip-addr.json`) and the active connections (`nm-active`). CI does the same with a real NetworkManager over a virtual pair (`crates/linkd/tests/netns.rs`); what this adds is a physical NIC and its driver.
 
 ## macOS blocked accessory and its notification
 

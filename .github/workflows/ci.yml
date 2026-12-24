@@ -47,6 +47,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A DHCP server and client and the network manager for the tests to run in their own namespaces.
+      # Masked first, so that installing them starts nothing on the runner itself.
+      - run: |
+          sudo systemctl mask NetworkManager.service NetworkManager-wait-online.service dnsmasq.service dhcpcd.service
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends dnsmasq-base dhcpcd-base network-manager
       - run: cargo test -p linkd --test netns --locked --no-run
       # sudo resets the environment, and rustup finds its toolchain through HOME.
       - run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test -p linkd --test netns --locked -- --ignored --nocapture

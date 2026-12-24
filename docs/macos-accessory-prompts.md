@@ -4,19 +4,24 @@ On a Mac with Apple silicon, the "Allow accessories to connect" setting (Privacy
 
 Sources, read 2026-12-03: [Allow USB and other accessories to connect to your Mac](https://support.apple.com/102282) and [Manage USB pairing, Apple Platform Deployment](https://support.apple.com/guide/deployment/manage-usb-pairing-depf8a4cb051/web).
 
-## What is not known
+## How macOS shows it
 
-No source found documents how a Mac reports a blocked accessory: no log message, `ioreg` property or API for the approval state was found, and the development Mac had no USB device attached to capture one. The planner already reports `Diagnosis::AccessoryBlocked` for any device a backend lists in `Inventory::blocked_accessories`; the macOS backend lists none, so a blocked accessory currently shows only as a link that never appears.
+The I/O registry holds one object of class `IOPort` for each physical port, and `ioreg -r -c IOPort -d 1 -l -w0` prints them without root. On a Mac laptop with Apple silicon each USB-C port and the SD slot carry the state of the approval as properties:
 
-## What settles it
+- `ConnectionActive`: something is plugged in.
+- `AuthorizationRequired`: the setting covers this port. It is `Yes` on a port whose accessory works and on an empty port, so it is no sign of a blocked accessory.
+- `UserAuthorizationPending`: macOS is waiting for the user's answer.
+- `TransportsUnauthorized`: the transports (`USB2`, `USB3`, `CIO` and so on) macOS withholds from the accessory.
 
-A capture, taken on a Mac while an accessory is waiting for approval and again after approval, of the USB bus (`system_profiler SPUSBHostDataType -json`, and `SPUSBDataType` on earlier macOS), `ioreg -p IOUSB -l -w0` and the unified log filtered to the USB subsystems. `linkctl capture <directory>` on a Mac stores them (`data-types`, `usb-host-profile.json`, `usb-profile.json`, `ioreg-usb`, `usb-log`) with the rest of the backend's inputs; run it once while the accessory waits and once after approval. The difference between the two captures is the detector's input, and its fixtures.
+A port with a usable Mac attached reads `AuthorizationRequired = Yes`, `UserAuthorizationPending = No` and `TransportsUnauthorized = ()`. Apple's accessory daemon decides whether to prompt from the same properties: its matching plug-in takes a port as waiting for the user when `AuthorizationRequired` and `UserAuthorizationPending` are set and `UserAuthorizationStatus` is 1 (`com.apple.accessoryd.matching`, read in the decompiled iOS image at [EthanArbuckle/iPhone18-3_26.1_23B85_Restore](https://github.com/EthanArbuckle/iPhone18-3_26.1_23B85_Restore)). Apple publishes no documentation of these properties.
+
+Two signs that look usable are not. An attached Mac's network interface is missing from `networksetup -listallhardwareports` when it works, because its driver marks it as a hidden configuration, so a missing hardware port says nothing about approval. The objects below a port give a state for each transport, and a port that works over USB 3 shows its unused USB 2 transport as unauthorised, so only the list on the port itself counts.
 
 ## The detector in the macOS backend
 
-The backend lists a Mac network function (Apple vendor id, product ids 0x1902, 0x1903, 0x1905) found anywhere in the USB bus as a blocked accessory when no hardware port with USB in its name exists. It reads the bus before it decides there is no bridge or adapter to report, because an accessory waiting for approval is the case where neither exists, and only when no USB hardware port could explain the function.
+The backend reports a connected port as blocked while `UserAuthorizationPending` is `Yes`, or while `TransportsUnauthorized` is not empty, which is the state left by Don't Allow. It names the port, for example `Accessory on USB-C port 3`, since a blocked accessory has not told macOS what it is. This covers every accessory and not only a Mac: whatever waits on the port, a cable plugged into it carries nothing until it is approved. A Mac whose ports have no such properties reports nothing.
 
-Which view it reads depends on the Mac: `system_profiler -listDataTypes` names `SPUSBHostDataType` on current macOS, where the earlier `SPUSBDataType` is still answered but always empty (read on a Mac running Darwin 27, with a second Mac attached over USB-C; the detector would have been silently dead there). The two schemas name the ids differently (`vendor_id` and `product_id`, against `USBDeviceKeyVendorID` and `USBDeviceKeyProductID`), and the detector reads either. The current-schema fixture in the tests is that real output with serial numbers and locations removed; the device in it was attached and usable, so it shows the schema and not what a blocked accessory looks like. Whether a device waiting for approval appears in the listing at all is still a hypothesis, and a capture as described above is what confirms or corrects it.
+The usable state in the tests is real output. The two blocked states are synthetic, made from that output by changing the values above. `linkctl capture <directory>` stores the registry's ports (`ioreg-ports`) and the views of the USB bus (`usb-host-profile.json`, `usb-profile.json`, `ioreg-usb`, `usb-log`); taken while an accessory waits and again after the answer, the difference in `ioreg-ports` confirms the values or corrects them.
 
 ## From the daemon to the user
 
@@ -27,4 +32,4 @@ The daemon runs as root and cannot show anything in a user's session. It publish
 
 ## Status
 
-The detector, the status file, the notifier and the LaunchAgent text are exercised against fakes. What needs a Mac and a person at it: a real capture while an accessory waits for approval (to replace the synthetic detector fixtures), the notification appearing, and the LaunchAgent loading. Run `linkctl notify install` as the logged-in user, plug in a Mac over USB-C with the setting at Ask every time, and expect one notification; approving the prompt clears the entry on the next run.
+The detector, the status file, the notifier and the LaunchAgent text are exercised against fakes. What needs a Mac and a person at it: a real capture while an accessory waits for approval (to replace the two synthetic fixtures), the notification appearing, and the LaunchAgent loading. Run `linkctl notify install` as the logged-in user, plug in a Mac over USB-C with the setting at Ask every time, and expect one notification; approving the prompt clears the entry on the next run.

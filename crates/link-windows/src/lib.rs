@@ -7,7 +7,7 @@
 //! unverified until a real capture replaces them.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -338,6 +338,11 @@ impl<S: System> Backend for WindowsBackend<S> {
             routes: owned,
             ..Inventory::default()
         })
+    }
+
+    /// Each of linkd's routes has one next hop.
+    fn spreading(&self) -> Option<Spreading> {
+        Some(Spreading::PerDestination)
     }
 
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {

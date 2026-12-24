@@ -261,11 +261,11 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         if self.ticks.is_multiple_of(REFRESH_TICKS) {
             out.extend(self.node.advertise());
         }
-        let can_spread = self.backend.can_spread();
+        let spreading = self.backend.spreading();
         for (peer, measurement) in &self.measurements {
-            self.node.set_spread(
+            self.node.set_spreading(
                 peer,
-                can_spread && bundle::decide(measurement) == Decision::Spread,
+                spreading.filter(|_| bundle::decide(measurement) == Decision::Spread),
             );
         }
         let outcome = reconcile_routing_with_ownership(
@@ -303,7 +303,7 @@ pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use link_core::probe::{FAILURES_TO_DOWN, SUCCESSES_TO_UP};
-    use link_core::reconcile::Undo;
+    use link_core::reconcile::{Spreading, Undo};
     use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
     use link_proto::{Hello, Message, seal};
     use std::net::Ipv4Addr;
@@ -315,7 +315,7 @@ pub(crate) mod tests {
     pub(crate) struct Host {
         pub(crate) inventory: Inventory,
         pub(crate) applied: Vec<Action>,
-        pub(crate) can_spread: bool,
+        pub(crate) spreading: Option<Spreading>,
         /// A cable that went away after the inventory was read: a route through it is refused.
         pub(crate) vanished: Option<String>,
     }
@@ -347,8 +347,8 @@ pub(crate) mod tests {
                 steps: Vec::new(),
             })
         }
-        fn can_spread(&self) -> bool {
-            self.can_spread
+        fn spreading(&self) -> Option<Spreading> {
+            self.spreading
         }
     }
 
@@ -385,7 +385,7 @@ pub(crate) mod tests {
                 ..Inventory::default()
             },
             applied: Vec::new(),
-            can_spread: false,
+            spreading: None,
             vanished: None,
         }
     }
@@ -726,9 +726,12 @@ pub(crate) mod tests {
     }
 
     /// A reaches C only through B, over two cables to B: the second cable is `enx1`.
-    fn spread_daemon(can_spread: bool, measurement: Option<Measurement>) -> Daemon<Host, Script> {
+    fn spread_daemon(
+        spreading: Option<Spreading>,
+        measurement: Option<Measurement>,
+    ) -> Daemon<Host, Script> {
         let mut daemon = daemon(vec![Sample::Reached { mbps: 10_000 }]);
-        daemon.backend.can_spread = can_spread;
+        daemon.backend.spreading = spreading;
         daemon.backend.inventory.interfaces.push(second_link());
         if let Some(measurement) = measurement {
             daemon = daemon.with_measurements(BTreeMap::from([("B".to_owned(), measurement)]));
@@ -766,7 +769,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cables_that_measured_a_gain_carry_the_traffic_to_the_peer_and_through_it() {
-        let mut d = spread_daemon(true, Some(gain()));
+        let mut d = spread_daemon(Some(Spreading::PerFlow), Some(gain()));
         let spread = &d.backend.inventory.spread;
         assert_eq!(
             spread.iter().map(|r| r.destination).collect::<Vec<_>>(),
@@ -803,7 +806,7 @@ pub(crate) mod tests {
             alone: vec![10_000, 10_000],
             together: 10_500,
         };
-        let d = spread_daemon(true, Some(flat));
+        let d = spread_daemon(Some(Spreading::PerFlow), Some(flat));
         assert!(d.backend.inventory.spread.is_empty());
         assert_eq!(d.backend.inventory.routes, one_path_each());
     }
@@ -824,20 +827,87 @@ pub(crate) mod tests {
     #[test]
     fn nothing_is_spread_without_a_measurement_or_on_a_host_that_cannot() {
         assert!(
-            spread_daemon(true, None)
+            spread_daemon(Some(Spreading::PerFlow), None)
                 .backend
                 .inventory
                 .spread
                 .is_empty()
         );
-        let d = spread_daemon(false, Some(gain()));
+        let d = spread_daemon(None, Some(gain()));
         assert!(d.backend.inventory.spread.is_empty());
         assert_eq!(d.backend.inventory.routes, one_path_each());
     }
 
     #[test]
+    fn a_host_with_one_gateway_per_route_shares_the_addresses_behind_the_peer_between_the_cables() {
+        let mut d = spread_daemon(Some(Spreading::PerDestination), Some(gain()));
+        let behind = |last| Ipv4Addr::new(169, 254, 2, last);
+        d.receive(
+            "bridge0",
+            &seal(
+                &Message::Advert(link_proto::Advert {
+                    machine: "C".into(),
+                    seq: 2,
+                    links: vec![link_proto::LinkAdvert {
+                        peer: "B".into(),
+                        up: true,
+                        cost: 1,
+                    }],
+                    addresses: vec![behind(9), behind(10), behind(11)],
+                }),
+                &key(3),
+            ),
+        );
+        d.tick().unwrap();
+        let through = |destination, via, interface: &str| RouteEntry {
+            destination,
+            via,
+            interface: interface.into(),
+        };
+        let (first, second) = (Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(169, 254, 7, 2));
+        let mut routes = d.backend.inventory.routes.clone();
+        routes.sort();
+        assert_eq!(
+            routes,
+            [
+                on_link(first, "bridge0"),
+                through(behind(9), first, "bridge0"),
+                through(behind(10), second, "enx1"),
+                through(behind(11), first, "bridge0"),
+                on_link(second, "enx1"),
+            ],
+            "B's own addresses stay on their cables, and C's alternate"
+        );
+        assert!(d.backend.inventory.spread.is_empty());
+        let before = d.backend.applied.len();
+        d.tick().unwrap();
+        assert_eq!(
+            d.backend.applied.len(),
+            before,
+            "the next tick changes nothing"
+        );
+
+        d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
+        d.tick().unwrap();
+        assert!(
+            d.backend
+                .inventory
+                .routes
+                .iter()
+                .all(|r| r.interface == "bridge0"),
+            "with one cable left everything uses it"
+        );
+    }
+
+    #[test]
+    fn a_host_with_one_gateway_per_route_shares_nothing_without_a_measured_gain() {
+        let d = spread_daemon(Some(Spreading::PerDestination), None);
+        assert_eq!(d.backend.inventory.routes, one_path_each());
+    }
+
+    #[test]
     fn a_spread_route_gives_way_to_a_single_route_when_a_cable_is_lost() {
-        let mut d = spread_daemon(true, Some(gain()));
+        let mut d = spread_daemon(Some(Spreading::PerFlow), Some(gain()));
         d.backend.inventory.interfaces.retain(|i| i.name != "enx1");
         d.tick().unwrap();
         assert!(d.backend.inventory.spread.is_empty());

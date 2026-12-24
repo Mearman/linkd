@@ -49,11 +49,22 @@ pub trait Backend {
         Ok(Vec::new())
     }
 
-    /// Whether this host can spread flows over parallel links to one neighbour. A host that
-    /// cannot is never given a spread route, and measures nothing worth spreading.
-    fn can_spread(&self) -> bool {
-        false
+    /// How this host can share traffic between parallel links to one neighbour, or `None` when it
+    /// cannot. Only a host that can spread per flow is given a spread route.
+    fn spreading(&self) -> Option<Spreading> {
+        None
     }
+}
+
+/// How a host shares traffic between parallel links to one neighbour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spreading {
+    /// The kernel takes several next hops for one destination and picks one per flow, so the flows
+    /// to a single address use every link.
+    PerFlow,
+    /// The kernel takes one next hop for a destination, so each address behind the neighbour is
+    /// routed over one of the links and different addresses use different links.
+    PerDestination,
 }
 
 /// One input a backend reads from its host, named for the file a capture stores it in.

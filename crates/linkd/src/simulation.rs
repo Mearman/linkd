@@ -503,7 +503,10 @@ fn traffic_to_a_peer_and_through_it_is_spread_over_equal_cables_only_when_marked
         net.nodes["A"].desired_routing().spread.is_empty(),
         "nothing is spread until a measurement says so"
     );
-    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    net.nodes
+        .get_mut("A")
+        .unwrap()
+        .set_spreading("B", Some(Spreading::PerFlow));
     let desired = net.nodes["A"].desired_routing();
     // B has an address on each of its three cables, and C one on each of its two.
     assert_eq!(
@@ -548,7 +551,10 @@ fn traffic_to_a_peer_and_through_it_is_spread_over_equal_cables_only_when_marked
 #[test]
 fn a_slower_cable_is_no_part_of_a_spread() {
     let mut net = parallel_cables();
-    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    net.nodes
+        .get_mut("A")
+        .unwrap()
+        .set_spreading("B", Some(Spreading::PerFlow));
     let desired = net.nodes["A"].desired_routing();
     assert!(
         desired.spread.is_empty(),
@@ -567,7 +573,10 @@ fn a_lan_between_the_same_machines_is_no_part_of_a_spread() {
     net.connect(&["A", "B"]);
     net.connect_lan(&["A", "B"]);
     net.start();
-    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    net.nodes
+        .get_mut("A")
+        .unwrap()
+        .set_spreading("B", Some(Spreading::PerFlow));
     let one_cable = net.nodes["A"].desired_routing();
     assert!(
         one_cable.spread.is_empty(),
@@ -600,7 +609,10 @@ fn a_lan_between_the_same_machines_is_no_part_of_a_spread() {
 #[test]
 fn a_spread_peer_with_one_cable_left_falls_back_to_a_single_route() {
     let mut net = parallel_cables();
-    net.nodes.get_mut("A").unwrap().set_spread("B", true);
+    net.nodes
+        .get_mut("A")
+        .unwrap()
+        .set_spreading("B", Some(Spreading::PerFlow));
     net.measure(4, true, 500);
     net.measure(0, false, 1);
     let desired = net.nodes["A"].desired_routing();

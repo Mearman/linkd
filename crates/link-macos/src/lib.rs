@@ -5,7 +5,7 @@
 //! output captured from a real Mac without touching one.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
 use link_core::system::System;
 use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
 use serde::Deserialize;
@@ -354,6 +354,12 @@ impl<S: System> Backend for MacBackend<S> {
             interfaces,
             ..Inventory::default()
         })
+    }
+
+    /// The kernel holds one route per destination and refuses a second, so no destination has two
+    /// gateways.
+    fn spreading(&self) -> Option<Spreading> {
+        Some(Spreading::PerDestination)
     }
 
     fn captures(&mut self) -> Result<Vec<Capture>, BackendError> {

@@ -112,6 +112,7 @@ The output gives each cable's Mbit/s alone, both together, and the decision (`Sp
 
 ```sh
 ip route show proto 99    # Linux: one route to each address of the second and third hosts, with a nexthop per cable
+netstat -rn -f inet       # macOS: each of the second host's addresses on its own cable, those of the hosts behind it over the cables in turn
 ```
 
-Run a few parallel TCP streams from the near host to the second, then to the third, and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. `linkd` spreads only on Linux: macOS routes a destination through one gateway and Windows is not given spread routes, so on those hosts the measurement is recorded and ignored. Whether real cables gain from it is what this run decides.
+Run a few parallel TCP streams from the near host to the second, then to the third, and read each cable's byte counters (`ip -s link`); both should carry traffic only on a measured `Spread`. A pair that measured `Single` must show one route and one cable in use. That is the check for Linux, where flows to one address are spread. macOS and Windows share out addresses, not flows, so there run one stream to each of the second host's two addresses, or to two addresses behind it, and expect one cable each (`netstat -I <interface> -b` on macOS). Whether real cables gain from it is what this run decides.

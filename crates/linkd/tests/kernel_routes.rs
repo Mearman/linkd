@@ -236,9 +236,9 @@ mod macos {
         let refused = backend.apply(&Action::AddRoute(routes[0].clone()));
         assert!(refused.is_err(), "the route is already there");
         // The addresses behind one neighbour can be shared out over its cables, which is what the two
-        // gateway routes above do, but one of those addresses cannot have both cables.
+        // gateway routes above do, but one of those addresses cannot have an ordinary route over both.
         let both = backend.apply(&Action::AddRoute(route([169, 254, 80, 1], far, second)));
-        assert!(both.is_err(), "a destination has one gateway");
+        assert!(both.is_err(), "a destination has one ordinary route");
         assert_eq!(interface_to([169, 254, 80, 1].into()), first);
         for unwanted in routes {
             backend.apply(&Action::RemoveRoute(unwanted)).unwrap();

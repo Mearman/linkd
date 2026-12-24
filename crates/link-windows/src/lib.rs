@@ -443,9 +443,10 @@ impl<S: System> Backend for WindowsBackend<S> {
                 "Windows is not given spread routes: it cannot be told to hash flows over equal routes"
                     .into(),
             )),
-            Action::MarkUnmanaged { interface } => Err(BackendError(format!(
+            Action::MarkUnmanaged { interface } | Action::ReturnToManager { interface } => {
+                Err(BackendError(format!(
                 "Windows has no network manager to leave {interface} alone"
-            ))),
+            )))}
         }
     }
 }

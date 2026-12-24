@@ -209,6 +209,9 @@ mod tests {
                         i.manager_owned = false;
                     }
                 }
+                Action::ReturnToManager { interface } => {
+                    return Err(BackendError(format!("{interface}: never planned")));
+                }
                 Action::SetForwarding { enabled } => self.inventory.forwarding = *enabled,
                 Action::AddRoute(route) => self.inventory.routes.push(route.clone()),
                 Action::RemoveRoute(route) => self.inventory.routes.retain(|r| r != route),

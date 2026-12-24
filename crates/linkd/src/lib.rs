@@ -180,6 +180,14 @@ impl Node {
         self.direct.keys().cloned().collect()
     }
 
+    /// Whether a peer has been heard on an interface with a link-local address of its own there, which
+    /// is what the far end of a cable has. A peer on a LAN gives its address on that LAN.
+    pub fn hears_link_local_peer(&self, interface: &str) -> bool {
+        self.direct
+            .iter()
+            .any(|((i, _), n)| i == interface && n.address.is_some_and(|a| a.is_link_local()))
+    }
+
     /// Records a measured state for a direct link and, when it changed, floods the new link-state.
     /// Returns nothing to send when the state is unchanged or the peer is not a neighbour.
     pub fn set_link(&mut self, interface: &str, peer: &str, up: bool, cost: u32) -> Vec<Send> {
@@ -567,6 +575,7 @@ impl Node {
 pub mod config;
 pub mod daemon;
 pub mod declared;
+pub mod handover;
 pub mod runtime;
 pub mod udp;
 

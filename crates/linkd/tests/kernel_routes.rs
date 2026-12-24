@@ -33,12 +33,23 @@ fn owned(backend: &mut impl Backend) -> Vec<RouteEntry> {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use link_core::{NextHop, SpreadRoute};
     use link_macos::MacBackend;
+    use std::collections::BTreeMap;
+    use std::net::TcpStream;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
 
     const CABLES: [(&str, &str); 2] = [("feth70", "feth71"), ("feth72", "feth73")];
 
+    /// The tests share the host's interfaces, routes and journal, so one runs at a time.
+    static HOST: Mutex<()> = Mutex::new(());
+
     /// Two pairs of joined virtual Ethernet interfaces, removed at the end.
-    struct Cables;
+    struct Cables {
+        _host: MutexGuard<'static, ()>,
+    }
 
     fn unplug((near, far): (&str, &str)) {
         for interface in [near, far] {
@@ -48,7 +59,9 @@ mod macos {
 
     impl Cables {
         fn plug() -> Self {
-            let cables = Cables;
+            let cables = Cables {
+                _host: HOST.lock().unwrap_or_else(PoisonError::into_inner),
+            };
             for (index, (near, far)) in CABLES.iter().enumerate() {
                 for argv in [
                     vec!["ifconfig", near, "create"],
@@ -86,6 +99,110 @@ mod macos {
             .find_map(|line| line.trim().strip_prefix("interface: "))
             .unwrap()
             .to_owned()
+    }
+
+    /// Records the openings of connections to an address that arrive at one end of a cable.
+    fn record(interface: &str, address: Ipv4Addr) -> Child {
+        Command::new("tcpdump")
+            .args(["-n", "-q", "-l", "--immediate-mode", "-i", interface])
+            .arg(format!(
+                "tcp[tcpflags] & tcp-syn != 0 and dst host {address}"
+            ))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Opens `count` connections to an address where nobody answers, and returns how many times each
+    /// asked on each cable, by source port. macOS asks again after a second, so one that kept to
+    /// its cable asked there more than once and never on the other.
+    fn openings(address: Ipv4Addr, count: usize) -> [BTreeMap<String, usize>; 2] {
+        let recorders = CABLES.map(|(_, far)| record(far, address));
+        std::thread::sleep(Duration::from_secs(2));
+        std::thread::scope(|scope| {
+            for _ in 0..count {
+                scope.spawn(|| {
+                    let to = (address, 9000).into();
+                    TcpStream::connect_timeout(&to, Duration::from_millis(2500)).unwrap_err()
+                });
+            }
+        });
+        recorders.map(|mut recorder| {
+            recorder.kill().unwrap();
+            let output = recorder.wait_with_output().unwrap();
+            let mut ports = BTreeMap::new();
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                // `<time> IP <address>.<port> > <address>.<port>: tcp 0`
+                let from = line.split(' ').nth(2).unwrap();
+                let (_, port) = from.rsplit_once('.').unwrap();
+                *ports.entry(port.to_owned()).or_default() += 1;
+            }
+            ports
+        })
+    }
+
+    fn filter_status() -> String {
+        let info = Host.run(&["pfctl", "-s", "info"]).unwrap();
+        info.split_whitespace().nth(1).unwrap().to_owned()
+    }
+
+    #[test]
+    #[ignore = "needs root; creates interfaces and changes routes and packet filter rules"]
+    fn the_connections_to_one_address_use_both_cables_and_each_keeps_to_its_own() {
+        const CONNECTIONS: usize = 32;
+        let _cables = Cables::plug();
+        let [(first, _), (second, _)] = CABLES;
+        let (near, far) = ([169, 254, 70, 9], [169, 254, 72, 9]);
+        let filter = filter_status();
+        let mut backend = MacBackend::new(Host);
+        let pins = [route(near, near, first), route(far, far, second)];
+        for pin in &pins {
+            backend.apply(&Action::AddRoute(pin.clone())).unwrap();
+            // Nobody is at the far end to answer for the address. `arp` takes an entry for an address
+            // that has a route of its own only when it is told the interface.
+            let address = pin.destination.to_string();
+            let mac = "02:00:00:00:00:01";
+            Host.run(&["arp", "-s", &address, mac, "ifscope", &pin.interface])
+                .unwrap();
+        }
+        let [on_first, on_second] = openings(near.into(), CONNECTIONS);
+        assert_eq!((on_first.len(), on_second.len()), (CONNECTIONS, 0));
+
+        let spread = SpreadRoute {
+            destination: near.into(),
+            hops: pins
+                .iter()
+                .map(|pin| NextHop {
+                    via: pin.via,
+                    interface: pin.interface.clone(),
+                })
+                .collect(),
+        };
+        backend
+            .apply(&Action::AddSpreadRoute(spread.clone()))
+            .unwrap();
+        assert_eq!(backend.inventory().unwrap().spread, [spread]);
+        assert_eq!(owned(&mut backend), pins, "the routes stay under the rules");
+        let [on_first, on_second] = openings(near.into(), CONNECTIONS);
+        assert_eq!(
+            (on_first.len(), on_second.len()),
+            (CONNECTIONS / 2, CONNECTIONS / 2),
+            "{on_first:?} {on_second:?}"
+        );
+        assert!(
+            on_first.keys().all(|port| !on_second.contains_key(port)),
+            "a connection changed cables: {on_first:?} {on_second:?}"
+        );
+        assert!(
+            on_first.values().chain(on_second.values()).all(|n| *n > 1),
+            "a connection asked only once, so nothing shows that it keeps to its cable"
+        );
+
+        journal::revert(&mut Host, &mut backend, link_macos::JOURNAL_PATH).unwrap();
+        assert_eq!(backend.inventory().unwrap().spread, []);
+        assert_eq!(owned(&mut backend), []);
+        assert_eq!(filter_status(), filter, "the filter is left as it was");
     }
 
     #[test]

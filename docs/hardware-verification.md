@@ -85,7 +85,7 @@ linkctl capture waiting
 linkctl capture approved
 ```
 
-Expect one notification naming the accessory and the step while the prompt waits, and none after approval. `diff -r before waiting` and `diff -r waiting approved` show what the USB bus, `ioreg` and the unified log print in each state (`usb-profile.json`, `ioreg-usb`, `usb-log`); that difference is what replaces the synthetic fixtures behind the detector. `linkctl notify uninstall` removes the agent afterwards.
+Expect one notification naming the accessory and the step while the prompt waits, and none after approval. `diff -r before waiting` and `diff -r waiting approved` show what each state looks like; in `ioreg-ports`, the port in use should read `"UserAuthorizationPending" = Yes` while the prompt waits and `No` after approval, with `"TransportsUnauthorized" = ()`. Repeat with Don't Allow and expect the accessory to stay listed as blocked. These captures replace the synthetic fixtures behind the detector. `linkctl notify uninstall` removes the agent afterwards.
 
 ## Peers on a LAN or Wi-Fi
 

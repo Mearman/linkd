@@ -20,10 +20,10 @@ const BRIDGE_PORT: &str = "Thunderbolt Bridge";
 /// The commands the inventory runs, shared with the capture so a capture is the inventory's exact input.
 const HARDWARE_PORTS: &[&str] = &["networksetup", "-listallhardwareports"];
 const DEFAULT_ROUTE: &[&str] = &["route", "-n", "get", "default"];
-const DATA_TYPES: &[&str] = &["system_profiler", "-listDataTypes"];
-/// The USB bus as current macOS lists it; `system_profiler -listDataTypes` names it when it exists.
-const USB_HOST_TYPE: &str = "SPUSBHostDataType";
-const USB_HOST_PROFILE: &[&str] = &["system_profiler", USB_HOST_TYPE, "-json"];
+/// Each physical port, with what is connected to it and whether the user has approved it.
+const PORTS_REGISTRY: &[&str] = &["ioreg", "-r", "-c", "IOPort", "-d", "1", "-l", "-w0"];
+/// The USB bus as current macOS lists it.
+const USB_HOST_PROFILE: &[&str] = &["system_profiler", "SPUSBHostDataType", "-json"];
 /// The USB bus as earlier macOS lists it. Current macOS still answers it, with an empty list.
 const USB_LEGACY_PROFILE: &[&str] = &["system_profiler", "SPUSBDataType", "-json"];
 const THUNDERBOLT_PROFILE: &[&str] = &["system_profiler", "SPThunderboltDataType", "-json"];
@@ -63,50 +63,39 @@ fn ifconfig_address(text: &str) -> Option<Address> {
     })
 }
 
-/// USB product ids of the network functions a Mac presents on a USB-C cable (two NCM functions).
-const MAC_NCM_PRODUCTS: [&str; 3] = ["0x1902", "0x1903", "0x1905"];
-const APPLE_VENDOR: &str = "0x05ac";
-
-/// Names of Mac network functions that `system_profiler` lists on the USB bus, however deeply
-/// nested under hubs, in either schema: `vendor_id` and `product_id` on earlier macOS,
-/// `USBDeviceKeyVendorID` and `USBDeviceKeyProductID` on current macOS.
+/// The ports whose accessory macOS keeps unusable until the user approves it, in the order `ioreg`
+/// lists them, each named for a person looking for the right cable.
 ///
-/// HYPOTHESIS, not verified against a blocked accessory: both schemas were read from real
-/// output for an attached, usable device, and the product ids are the Mac NCM ids the Spark-side
-/// driver work found. Whether a device waiting for approval appears here at all is not
-/// documented; `docs/macos-accessory-prompts.md` says what capture would settle it.
-fn mac_usb_functions(profile: &serde_json::Value) -> Vec<String> {
-    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
-        if let Some(object) = value.as_object() {
-            let id = |key: &str| {
-                object
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .map(str::to_lowercase)
+/// A connected port is blocked while macOS waits for the user's answer
+/// (`UserAuthorizationPending`), and after a refusal while a transport the accessory asked for is
+/// still withheld (`TransportsUnauthorized`). `AuthorizationRequired` is no sign of it: it is set
+/// on every port the setting covers, a working one and an empty one included. A port that needs no
+/// approval, or a Mac that has none of these ports, lacks the properties and is never blocked.
+///
+/// SYNTHETIC for the blocked states: the properties are read from real output for usable
+/// accessories, and `docs/macos-accessory-prompts.md` says where the meaning of the values comes
+/// from and which capture would confirm it.
+fn blocked_ports(registry: &str) -> Vec<String> {
+    registry
+        .split("+-o ")
+        .filter_map(|port| {
+            let property = |name: &str| {
+                port.lines().find_map(|line| {
+                    let (key, value) = line.trim().split_once(" = ")?;
+                    (key.trim_matches('"') == name).then_some(value)
+                })
             };
-            let vendor = id("vendor_id")
-                .or_else(|| id("USBDeviceKeyVendorID"))
-                .unwrap_or_default();
-            let product = id("product_id")
-                .or_else(|| id("USBDeviceKeyProductID"))
-                .unwrap_or_default();
-            if vendor.contains(APPLE_VENDOR) && MAC_NCM_PRODUCTS.contains(&product.as_str()) {
-                found.push(
-                    object
-                        .get("_name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("Mac USB network function")
-                        .to_owned(),
-                );
+            let withheld = property("TransportsUnauthorized").is_some_and(|t| t != "()");
+            let blocked = property("ConnectionActive") == Some("Yes")
+                && (property("UserAuthorizationPending") == Some("Yes") || withheld);
+            if !blocked {
+                return None;
             }
-            object.values().for_each(|v| walk(v, found));
-        } else if let Some(array) = value.as_array() {
-            array.iter().for_each(|v| walk(v, found));
-        }
-    }
-    let mut found = Vec::new();
-    walk(profile, &mut found);
-    found
+            let kind = property("PortTypeDescription")?.trim_matches('"');
+            let number = property("PortNumber")?;
+            Some(format!("Accessory on {kind} port {number}"))
+        })
+        .collect()
 }
 
 /// Host routes linkd owns on macOS, read from `netstat -rn -f inet`: a route to a single IPv4
@@ -205,30 +194,6 @@ impl<S: System> MacBackend<S> {
         self.system.run(argv).map_err(BackendError)
     }
 
-    /// The Mac network functions on the USB bus when no USB hardware port exists for them. The bus
-    /// is read only then, since a USB port means a function that can be used is not blocked.
-    fn blocked_accessories(&mut self, ports: &str) -> Result<Vec<String>, BackendError> {
-        let usb_ports = ports
-            .lines()
-            .filter(|l| l.starts_with("Hardware Port: ") && l.contains("USB"))
-            .count();
-        if usb_ports > 0 {
-            return Ok(Vec::new());
-        }
-        let profile = if self
-            .run(DATA_TYPES)?
-            .lines()
-            .any(|l| l.trim() == USB_HOST_TYPE)
-        {
-            USB_HOST_PROFILE
-        } else {
-            USB_LEGACY_PROFILE
-        };
-        let usb = serde_json::from_str(&self.run(profile)?)
-            .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
-        Ok(mac_usb_functions(&usb))
-    }
-
     /// Records the change before it is made, so a crash after the change can still be reverted.
     fn journal(&mut self, undo: &Undo) -> Result<(), BackendError> {
         journal::append(&mut self.system, JOURNAL_PATH, undo).map_err(BackendError)
@@ -252,10 +217,9 @@ impl<S: System> Backend for MacBackend<S> {
             .into_iter()
             .filter(|(port, _)| is_wired_ethernet_port(port) || is_wifi_port(port))
             .collect();
-        // A Mac network function that the USB bus lists but that has produced no hardware port is
-        // attached yet unusable, which is what an accessory waiting for approval looks like. That
-        // is exactly when there is no bridge and no adapter, so it is read before the early return.
-        let blocked_accessories = self.blocked_accessories(&ports)?;
+        // Read before the early return: a cable to a Mac that has neither a bridge nor an adapter
+        // can still be waiting for approval.
+        let blocked_accessories = blocked_ports(&self.run(PORTS_REGISTRY)?);
         if bridge.is_none() && candidates.is_empty() {
             return Ok(Inventory {
                 blocked_accessories,
@@ -339,9 +303,9 @@ impl<S: System> Backend for MacBackend<S> {
             Capture::command("netstat-inet", NETSTAT_ROUTES),
             Capture::command("thunderbolt-profile.json", THUNDERBOLT_PROFILE),
             Capture::command("bridge-info", &["networksetup", "-getinfo", BRIDGE_PORT]),
-            // What a blocked accessory looks like is not documented (docs/macos-accessory-prompts.md),
-            // so the capture takes every view of the USB bus that could show it.
-            Capture::command("data-types", DATA_TYPES),
+            Capture::command("ioreg-ports", PORTS_REGISTRY),
+            // No detector reads the views of the USB bus. They show whether macOS lists the device
+            // behind a blocked port at all (docs/macos-accessory-prompts.md).
             Capture::command("usb-profile.json", USB_LEGACY_PROFILE),
             Capture::command("usb-host-profile.json", USB_HOST_PROFILE),
             Capture::command("ioreg-usb", &["ioreg", "-p", "IOUSB", "-l", "-w0"]),
@@ -501,23 +465,87 @@ mod tests {
     /// Real `netstat` rows from a Mac, plus one linkd-style host route through a link-local gateway.
     const NETSTAT: &str = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            10.0.0.1           UGScg                 en8       \n10/16              link#27            UCS                   en8      !\n10.0.0.1/32        link#27            UCS                   en8      !\n169.254.9.3        169.254.1.1        UGHS              bridge0       \n";
 
-    /// SYNTHETIC: shaped like `system_profiler SPUSBDataType -json` output, with a Mac network
-    /// function under a hub. Not captured from a real blocked accessory.
-    const USB_WITH_MAC: &str = r#"{"SPUSBDataType":[{"_name":"USB31Bus","_items":[{"_name":"USB3.1 Hub","vendor_id":"0x05e3","product_id":"0x0626","_items":[{"_name":"Mac","vendor_id":"apple_vendor_id 0x05ac","product_id":"0x1905"}]}]}]}"#;
-    const USB_EMPTY: &str = r#"{"SPUSBDataType":[]}"#;
-    /// The shape current macOS prints for the USB bus, read from a real Mac with a second Mac
-    /// attached over USB-C (serial numbers and locations removed). The device was usable, not
-    /// waiting for approval, so this shows the schema and not what a blocked accessory looks like.
-    const USB_HOST_WITH_MAC: &str = r#"{"SPUSBHostDataType":[{"_items":[{"_name":"Mac","USBDeviceKeyLinkSpeed":"480 Mb/s","USBDeviceKeyProductID":"0x1905","USBDeviceKeyProductVersion":"0x1509","USBDeviceKeyVendorID":"0x05ac","USBDeviceKeyVendorName":"Apple Inc.","USBKeyHardwareType":"Removable"}],"_name":"USB Host Controller"}]}"#;
-    /// `system_profiler -listDataTypes` on a Mac that lists the host-controller view.
-    const DATA_TYPES_WITH_HOST: &str =
-        "Available Datatypes:\nSPParallelATADataType\nSPUSBHostDataType\nSPWWANDataType\n";
+    /// Real `ioreg -r -c IOPort -d 1 -l -w0` output from an Apple silicon laptop on macOS 27, cut to
+    /// the properties that describe the port and its approval (identifiers removed): a USB-C port
+    /// with a second Mac attached and usable, the MagSafe port charging, which needs no approval,
+    /// and the empty SD slot.
+    const IOPORTS_USABLE: &str = r#"+-o Port-USB-C@3  <class AppleTCControllerType10, id 0x0, registered, matched, active, busy 0 (70 ms), retain 32>
+    {
+      "PortTypeDescription" = "USB-C"
+      "ConnectionCount" = 1
+      "AuthorizationPending" = No
+      "Description" = "Port-USB-C@3"
+      "TransportsProvisioned" = ("CC","USB3","USB2")
+      "AuthorizationRequired" = Yes
+      "TransportsSupported" = ("CC","USB2","USB3","CIO","DisplayPort")
+      "UserAuthorizationStatusDescription" = "No Action"
+      "UserAuthorizationPending" = No
+      "PortDescription" = "Port-USB-C@3"
+      "TransportsUnauthorized" = ()
+      "ConnectionActive" = Yes
+      "PortNumber" = 3
+      "TransportsActive" = ("CC","USB3")
+      "UserAuthorizationStatus" = 1
+    }
+    
+
++-o Port-MagSafe 3@1  <class AppleTCControllerType11, id 0x0, registered, matched, active, busy 0 (58 ms), retain 23>
+    {
+      "PortTypeDescription" = "MagSafe 3"
+      "AuthorizationRequired" = No
+      "UserAuthorizationStatusDescription" = "Not Required"
+      "ConnectionActive" = Yes
+      "PortNumber" = 1
+      "TransportsActive" = ("CC")
+      "UserAuthorizationStatus" = 0
+    }
+    
+
++-o Port-SD Card@1  <class AppleSDXCSlot, id 0x0, registered, matched, active, busy 0 (1 ms), retain 17>
+    {
+      "AuthorizationPending" = No
+      "TransportsUnauthorized" = ()
+      "ConnectionActive" = No
+      "AuthorizationRequired" = Yes
+      "TransportsActive" = ()
+      "UserAuthorizationPending" = No
+      "PortNumber" = 1
+      "PortTypeDescription" = "SD Card"
+      "UserAuthorizationStatus" = 1
+    }
+"#;
+
+    /// SYNTHETIC: [`IOPORTS_USABLE`] with the USB-C port waiting for the user. The property names
+    /// and types are the real ones; the values are what Apple's accessory daemon tests for before
+    /// it shows the prompt (`docs/macos-accessory-prompts.md`), not a capture of a waiting port.
+    fn ioports_waiting() -> String {
+        IOPORTS_USABLE.replacen(
+            r#""UserAuthorizationPending" = No"#,
+            r#""UserAuthorizationPending" = Yes"#,
+            1,
+        )
+    }
+
+    /// SYNTHETIC: the USB-C port after the prompt was dismissed: nothing is pending, and the
+    /// transports of the accessory stay unauthorised.
+    fn ioports_refused() -> String {
+        IOPORTS_USABLE
+            .replacen(
+                r#""TransportsUnauthorized" = ()"#,
+                r#""TransportsUnauthorized" = ("USB2","USB3")"#,
+                1,
+            )
+            .replacen(
+                r#""TransportsActive" = ("CC","USB3")"#,
+                r#""TransportsActive" = ("CC")"#,
+                1,
+            )
+    }
 
     struct Fake {
         adapters: std::collections::BTreeMap<String, String>,
-        usb: String,
-        /// The host-controller view of the USB bus, on a Mac that lists one.
-        host_usb: Option<String>,
+        hardware_ports: String,
+        ioports: String,
         ifconfig: String,
         getinfo: String,
         ran: Vec<String>,
@@ -527,8 +555,8 @@ mod tests {
         fn manual() -> Self {
             Fake {
                 adapters: std::collections::BTreeMap::new(),
-                usb: USB_EMPTY.into(),
-                host_usb: None,
+                hardware_ports: PORTS.into(),
+                ioports: IOPORTS_USABLE.into(),
                 ifconfig: IFCONFIG_MANUAL.into(),
                 getinfo: GETINFO_MANUAL.into(),
                 ran: Vec::new(),
@@ -546,7 +574,7 @@ mod tests {
         }
         fn run(&mut self, argv: &[&str]) -> Result<String, String> {
             match argv {
-                ["networksetup", "-listallhardwareports"] => Ok(PORTS.into()),
+                ["networksetup", "-listallhardwareports"] => Ok(self.hardware_ports.clone()),
                 ["route", "-n", "get", "default"] => Ok(ROUTE.into()),
                 ["ifconfig", "bridge0"] => Ok(self.ifconfig.clone()),
                 ["networksetup", "-getinfo", _] => Ok(self.getinfo.clone()),
@@ -554,16 +582,7 @@ mod tests {
                     Ok(self.adapters[*device].clone())
                 }
                 ["system_profiler", "SPThunderboltDataType", "-json"] => Ok(PROFILE.into()),
-                ["system_profiler", "SPUSBDataType", "-json"] => Ok(self.usb.clone()),
-                ["system_profiler", "-listDataTypes"] if self.host_usb.is_some() => {
-                    Ok(DATA_TYPES_WITH_HOST.into())
-                }
-                ["system_profiler", "-listDataTypes"] => {
-                    Ok("Available Datatypes:\nSPUSBDataType\n".into())
-                }
-                ["system_profiler", "SPUSBHostDataType", "-json"] => {
-                    self.host_usb.clone().ok_or("no such data type".to_owned())
-                }
+                ["ioreg", "-r", "-c", "IOPort", ..] => Ok(self.ioports.clone()),
                 ["ifconfig", _] => Ok(String::new()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
@@ -624,7 +643,7 @@ mod tests {
             }
             fn run(&mut self, argv: &[&str]) -> Result<String, String> {
                 match argv {
-                    ["system_profiler", "SPUSBDataType", "-json"] => Ok(USB_EMPTY.into()),
+                    ["ioreg", ..] => Ok(String::new()),
                     _ => Ok("Hardware Port: Wi-Fi\nDevice: en0\n".into()),
                 }
             }
@@ -675,136 +694,79 @@ mod tests {
         assert!(ran.contains(&"sysctl -w net.inet.ip.forwarding=1".to_owned()));
     }
 
-    #[test]
-    fn a_mac_function_on_the_usb_bus_with_no_usb_port_is_reported_blocked() {
+    /// What the backend reports as blocked, given the ports the registry lists and the hardware
+    /// ports `networksetup` lists.
+    fn blocked(ioports: &str, hardware_ports: &str) -> Vec<String> {
         let mut fake = Fake::manual();
-        fake.usb = USB_WITH_MAC.into();
-        let inv = MacBackend::new(fake).inventory().unwrap();
-        assert_eq!(inv.blocked_accessories, vec!["Mac".to_owned()]);
+        fake.ioports = ioports.into();
+        fake.hardware_ports = hardware_ports.into();
+        MacBackend::new(fake)
+            .inventory()
+            .unwrap()
+            .blocked_accessories
     }
 
     #[test]
-    fn no_usb_device_or_an_unrelated_one_reports_nothing() {
-        assert!(
-            MacBackend::new(Fake::manual())
-                .inventory()
-                .unwrap()
-                .blocked_accessories
-                .is_empty()
-        );
-        let mut fake = Fake::manual();
-        fake.usb = r#"{"SPUSBDataType":[{"_name":"Keyboard","vendor_id":"0x05ac","product_id":"0x024f"}]}"#.into();
-        assert!(
-            MacBackend::new(fake)
-                .inventory()
-                .unwrap()
-                .blocked_accessories
-                .is_empty()
+    fn a_usable_mac_is_not_blocked_though_networksetup_lists_no_usb_port_for_it() {
+        // macOS hides the interface of an attached Mac from `networksetup`, so its absence there
+        // says nothing about approval.
+        assert!(!PORTS.contains("USB"));
+        assert_eq!(blocked(IOPORTS_USABLE, PORTS), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unrelated_usb_lan_adapter_does_not_hide_an_accessory_waiting_for_approval() {
+        let ports = format!("Hardware Port: USB 10/100/1000 LAN\nDevice: en9\n\n{PORTS}");
+        assert_eq!(
+            blocked(&ioports_waiting(), &ports),
+            ["Accessory on USB-C port 3"]
         );
     }
 
-    /// A host whose hardware ports include a USB LAN adapter.
-    struct WithUsbPortOnly(Fake);
-    impl System for WithUsbPortOnly {
-        fn read(&self, p: &str) -> Option<String> {
-            self.0.read(p)
-        }
-        fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
-            self.0.write(p, c)
-        }
-        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
-            if argv == ["networksetup", "-listallhardwareports"] {
-                return Ok(format!(
-                    "Hardware Port: USB 10/100/1000 LAN\nDevice: en9\n\n{PORTS}"
-                ));
-            }
-            self.0.run(argv)
-        }
+    #[test]
+    fn an_accessory_the_user_refused_stays_blocked() {
+        assert_eq!(
+            blocked(&ioports_refused(), PORTS),
+            ["Accessory on USB-C port 3"]
+        );
     }
 
     #[test]
     fn a_blocked_accessory_is_reported_on_a_mac_with_no_ethernet_or_bridge_port() {
-        struct WifiOnly(Fake);
-        impl System for WifiOnly {
-            fn read(&self, p: &str) -> Option<String> {
-                self.0.read(p)
-            }
-            fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
-                self.0.write(p, c)
-            }
-            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
-                if argv == ["networksetup", "-listallhardwareports"] {
-                    return Ok("Hardware Port: Wi-Fi\nDevice: en0\n".to_owned());
-                }
-                self.0.run(argv)
-            }
-        }
-        let mut fake = Fake::manual();
-        fake.usb = USB_WITH_MAC.into();
-        let inv = MacBackend::new(WifiOnly(fake)).inventory().unwrap();
-        assert!(inv.interfaces.is_empty());
         assert_eq!(
-            inv.blocked_accessories,
-            vec!["Mac".to_owned()],
-            "a blocked accessory is exactly the case where no port was created for it"
+            blocked(&ioports_waiting(), "Hardware Port: Wi-Fi\nDevice: en0\n"),
+            ["Accessory on USB-C port 3"]
         );
     }
 
     #[test]
-    fn the_usb_bus_is_read_only_when_no_usb_port_could_explain_the_function() {
+    fn approving_or_unplugging_an_accessory_clears_it() {
         let mut fake = Fake::manual();
-        fake.usb = "not json".into();
-        let mut backend = MacBackend::new(WithUsbPortOnly(fake));
+        fake.ioports = ioports_waiting();
+        let mut backend = MacBackend::new(fake);
+        assert_eq!(backend.inventory().unwrap().blocked_accessories.len(), 1);
+        backend.system.ioports = IOPORTS_USABLE.into();
+        assert!(backend.inventory().unwrap().blocked_accessories.is_empty());
+        backend.system.ioports = ioports_waiting().replacen(
+            r#""ConnectionActive" = Yes"#,
+            r#""ConnectionActive" = No"#,
+            1,
+        );
         assert!(backend.inventory().unwrap().blocked_accessories.is_empty());
     }
 
     #[test]
-    fn a_mac_function_is_found_in_the_schema_current_macos_prints() {
-        let mut fake = Fake::manual();
-        fake.host_usb = Some(USB_HOST_WITH_MAC.into());
-        // The earlier view is empty on that macOS, as it is on a real current Mac.
-        fake.usb = USB_EMPTY.into();
-        let mut backend = MacBackend::new(fake);
-        assert_eq!(
-            backend.inventory().unwrap().blocked_accessories,
-            vec!["Mac".to_owned()]
+    fn each_waiting_port_is_named_and_a_mac_without_these_ports_reports_nothing() {
+        let second = ioports_waiting().replace("USB-C@3", "USB-C@1").replacen(
+            r#""PortNumber" = 3"#,
+            r#""PortNumber" = 1"#,
+            1,
         );
-    }
-
-    #[test]
-    fn the_earlier_view_is_read_when_the_host_controller_view_is_not_listed() {
-        let mut fake = Fake::manual();
-        fake.usb = USB_WITH_MAC.into();
-        let mut backend = MacBackend::new(fake);
         assert_eq!(
-            backend.inventory().unwrap().blocked_accessories,
-            vec!["Mac".to_owned()]
+            blocked(&format!("{}\n{second}", ioports_waiting()), PORTS),
+            ["Accessory on USB-C port 3", "Accessory on USB-C port 1"]
         );
-    }
-
-    #[test]
-    fn a_usb_hardware_port_means_the_function_is_usable_not_blocked() {
-        struct WithUsbPort(Fake);
-        impl System for WithUsbPort {
-            fn read(&self, p: &str) -> Option<String> {
-                self.0.read(p)
-            }
-            fn write(&mut self, p: &str, c: &str) -> Result<(), String> {
-                self.0.write(p, c)
-            }
-            fn run(&mut self, argv: &[&str]) -> Result<String, String> {
-                if argv == ["networksetup", "-listallhardwareports"] {
-                    return Ok(format!(
-                        "Hardware Port: USB 10/100/1000 LAN\nDevice: en9\n\n{PORTS}"
-                    ));
-                }
-                self.0.run(argv)
-            }
-        }
-        let mut fake = Fake::manual();
-        fake.usb = USB_WITH_MAC.into();
-        let inv = MacBackend::new(WithUsbPort(fake)).inventory().unwrap();
-        assert!(inv.blocked_accessories.is_empty());
+        assert!(blocked("", PORTS).is_empty());
     }
 
     // SYNTHETIC `ifconfig` text for a wired adapter: the status and inet lines this backend reads.
@@ -981,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_includes_the_usb_views_that_could_show_a_blocked_accessory() {
+    fn a_capture_includes_the_ports_and_the_usb_views_of_an_accessory() {
         let mut backend = MacBackend::new(Fake::manual());
         let captures = backend.captures().unwrap();
         let has = |name: &str| {
@@ -990,7 +952,7 @@ mod tests {
                 .any(|c| matches!(c, Capture::Command { name: n, .. } if n == name))
         };
         for name in [
-            "data-types",
+            "ioreg-ports",
             "usb-profile.json",
             "usb-host-profile.json",
             "ioreg-usb",

@@ -5,7 +5,7 @@
 //! against captured output without touching a machine.
 
 use link_core::journal::{self, command};
-use link_core::reconcile::{Backend, BackendError, Capture, Spreading, Undo};
+use link_core::reconcile::{Backend, BackendError, Capture, Revert, Spreading, Undo};
 use link_core::system::System;
 use link_core::{
     Action, Address, AddressSource, Interface, Inventory, Medium, NextHop, RdmaPort, RouteEntry,
@@ -702,6 +702,50 @@ impl<S: System> Backend for LinuxBackend<S> {
     }
 }
 
+impl<S: System> LinuxBackend<S> {
+    /// Whether an undo step has nothing left to do, by what the host holds now. The kernel takes an
+    /// interface's addresses and routes away with it, and `ip` fails for each of them from then on.
+    fn is_undone(&mut self, step: &[&str]) -> Result<bool, BackendError> {
+        match step {
+            ["ip", "addr" | "route", "replace", ..] => Ok(true),
+            ["ip", "addr", "del", cidr, "dev", interface] => {
+                let addrs: Vec<IpAddrEntry> =
+                    serde_json::from_str(&self.system.run(IP_ADDR).map_err(BackendError)?)
+                        .map_err(|e| BackendError(format!("ip -j addr: {e}")))?;
+                Ok(!addrs
+                    .iter()
+                    .filter(|entry| entry.ifname == *interface)
+                    .flat_map(|entry| &entry.addr_info)
+                    .any(|a| format!("{}/{}", a.local, a.prefixlen) == *cidr))
+            }
+            ["ip", "route", "del", destination, rest @ ..] => {
+                let routes: Vec<OwnedRoute> =
+                    serde_json::from_str(&self.system.run(IP_ROUTE_OWNED).map_err(BackendError)?)
+                        .map_err(|e| BackendError(format!("ip -j route proto: {e}")))?;
+                let device = match rest {
+                    ["dev", device, ..] => Some(*device),
+                    _ => None,
+                };
+                Ok(!routes.iter().any(|route| {
+                    route.dst.trim_end_matches("/32") == destination.trim_end_matches("/32")
+                        && (device.is_none() || route.dev.as_deref() == device)
+                }))
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+impl<S: System> Revert for LinuxBackend<S> {
+    fn undo(&mut self, step: &[String]) -> Result<(), BackendError> {
+        let step: Vec<&str> = step.iter().map(String::as_str).collect();
+        match self.system.run(&step) {
+            Err(_) if self.is_undone(&step)? => Ok(()),
+            ran => ran.map(|_| ()).map_err(BackendError),
+        }
+    }
+}
+
 fn ip_is_link_local(ip: Ipv4Addr) -> bool {
     ip.is_link_local()
 }
@@ -732,6 +776,8 @@ mod tests {
         owned_routes: String,
         dirs: BTreeMap<String, String>,
         nmcli_missing: bool,
+        /// Every command that changes the host fails.
+        refusing: bool,
     }
 
     impl Fake {
@@ -785,6 +831,7 @@ mod tests {
                 ["sysctl", "-n", "net.ipv4.ip_forward"] => Ok(self.forwarding.clone()),
                 ["sysctl", "-n", "net.ipv4.fib_multipath_hash_policy"] => Ok("0\n".into()),
                 ["ip", "-j", "route", "show", "proto", "99"] => Ok(self.owned_routes.clone()),
+                _ if self.refusing => Err("refused".into()),
                 other => {
                     self.events.push(other.join(" "));
                     Ok(String::new())
@@ -1439,8 +1486,12 @@ mod tests {
             })
             .unwrap();
         backend.system.events.clear();
+        let mut disk = Fake {
+            files: backend.system.files.clone(),
+            ..Fake::default()
+        };
         assert_eq!(
-            journal::revert(&mut backend.system, JOURNAL_PATH).unwrap(),
+            journal::revert(&mut disk, &mut backend, JOURNAL_PATH).unwrap(),
             3
         );
         assert_eq!(
@@ -1468,5 +1519,62 @@ mod tests {
                 .iter()
                 .all(|a| !matches!(a, Action::MarkUnmanaged { .. }))
         );
+    }
+
+    /// Whether each undo step succeeds on a host that refuses every change and holds `ip_addr` and
+    /// `owned_routes`.
+    fn undone(ip_addr: &str, owned_routes: &str, steps: &[&str]) -> Vec<bool> {
+        let mut fake = Fake::spark("10000\n");
+        fake.ip_addr = ip_addr.into();
+        fake.owned_routes = owned_routes.into();
+        fake.refusing = true;
+        let mut backend = LinuxBackend::new(fake, "spark");
+        steps
+            .iter()
+            .map(|step| {
+                let step: Vec<&str> = step.split(' ').collect();
+                backend.undo(&command(&step)).is_ok()
+            })
+            .collect()
+    }
+
+    const DELETIONS: [&str; 3] = [
+        "ip addr del 169.254.7.7/16 dev usb0",
+        "ip route del 169.254.9.9/32 dev usb0 proto 99",
+        "ip route del 169.254.9.8/32 proto 99",
+    ];
+
+    #[test]
+    fn an_undo_that_is_refused_fails_while_the_change_is_there() {
+        let ip_addr = r#"[{"ifname":"usb0","operstate":"UP","addr_info":[{"family":"inet","local":"169.254.7.7","prefixlen":16}]}]"#;
+        let routes = r#"[{"dst":"169.254.9.9","dev":"usb0"},{"dst":"169.254.9.8","nexthops":[{"gateway":"169.254.7.8","dev":"usb0"},{"gateway":"169.254.7.9","dev":"usb1"}]}]"#;
+        assert_eq!(undone(ip_addr, routes, &DELETIONS), [false; 3]);
+        assert_eq!(
+            undone(
+                ip_addr,
+                routes,
+                &[
+                    "sysctl -w net.ipv4.ip_forward=0",
+                    "nmcli general reload conf"
+                ]
+            ),
+            [false; 2]
+        );
+    }
+
+    #[test]
+    fn an_undo_has_nothing_left_to_do_once_the_interface_has_gone_or_come_back_bare() {
+        let bare = r#"[{"ifname":"usb0","operstate":"UP","addr_info":[]}]"#;
+        // The same address and destination on another interface are a different change.
+        let elsewhere = r#"[{"ifname":"usb1","operstate":"UP","addr_info":[{"family":"inet","local":"169.254.7.7","prefixlen":16}]}]"#;
+        let route = r#"[{"dst":"169.254.9.9","dev":"usb1"}]"#;
+        for (ip_addr, routes) in [("[]", "[]"), (bare, "[]"), (elsewhere, route)] {
+            assert_eq!(undone(ip_addr, routes, &DELETIONS), [true; 3], "{ip_addr}");
+        }
+        let restores = [
+            "ip addr replace 169.254.7.7/16 dev usb0",
+            "ip route replace 169.254.9.9/32 dev usb0 scope link proto 99",
+        ];
+        assert_eq!(undone("[]", "[]", &restores), [true; 2]);
     }
 }

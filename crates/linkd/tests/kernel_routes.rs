@@ -134,7 +134,7 @@ mod macos {
         }
         let journalled = Host.read(link_macos::JOURNAL_PATH).unwrap().lines().count();
         unplug(CABLES[0]);
-        let reverted = journal::revert(&mut Host, link_macos::JOURNAL_PATH);
+        let reverted = journal::revert(&mut Host, &mut backend, link_macos::JOURNAL_PATH);
         assert_eq!(reverted, Ok(journalled));
         assert_eq!(owned(&mut backend), []);
     }
@@ -200,7 +200,7 @@ mod windows {
             .unwrap()
             .lines()
             .count();
-        let reverted = journal::revert(&mut Host, link_windows::JOURNAL_PATH);
+        let reverted = journal::revert(&mut Host, &mut backend, link_windows::JOURNAL_PATH);
         let left = owned(&mut backend);
         powershell(&format!(
             "Remove-NetIPAddress -InterfaceAlias '{adapter}' -IPAddress 169.254.70.1 -Confirm:$false"

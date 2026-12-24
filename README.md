@@ -20,7 +20,7 @@ The formula and the Scoop manifest are written by the release workflow, so they 
 
 ## Commands
 
-`linkctl status` lists the direct links and their speed, `linkctl diagnose` explains what is wrong and what would be changed, `linkctl configure` proposes changes and `linkctl configure --apply` makes them, and `linkctl revert` undoes everything linkd changed, newest first.
+`linkctl status` lists the direct links and their speed, `linkctl diagnose` explains what is wrong and what would be changed, `linkctl configure` proposes changes and `linkctl configure --apply` makes them, and `linkctl revert` undoes everything linkd changed, newest first, passing over what went with an interface that is no longer there.
 
 ## Status
 

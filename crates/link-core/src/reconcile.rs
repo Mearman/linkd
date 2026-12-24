@@ -56,6 +56,18 @@ pub trait Backend {
     }
 }
 
+/// The other half of a [`Backend`]: undoing what its changes did, from the journal they left.
+pub trait Revert {
+    /// Runs one step of an [`Undo`].
+    ///
+    /// Succeeds when the step's work is done, whether or not the step did it: a step that takes away
+    /// an address or a route that is not there, or that sets an interface that is gone, has nothing
+    /// left to do. So does a step that puts back a route or an address of linkd's own, because the
+    /// entry of the change that first made it comes later in the revert and only takes it away. Fails
+    /// when the change is still in effect.
+    fn undo(&mut self, step: &[String]) -> Result<(), BackendError>;
+}
+
 /// How a host shares traffic between parallel links to one neighbour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spreading {

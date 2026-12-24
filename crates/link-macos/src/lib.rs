@@ -20,7 +20,12 @@ const BRIDGE_PORT: &str = "Thunderbolt Bridge";
 /// The commands the inventory runs, shared with the capture so a capture is the inventory's exact input.
 const HARDWARE_PORTS: &[&str] = &["networksetup", "-listallhardwareports"];
 const DEFAULT_ROUTE: &[&str] = &["route", "-n", "get", "default"];
-const USB_PROFILE: &[&str] = &["system_profiler", "SPUSBDataType", "-json"];
+const DATA_TYPES: &[&str] = &["system_profiler", "-listDataTypes"];
+/// The USB bus as current macOS lists it; `system_profiler -listDataTypes` names it when it exists.
+const USB_HOST_TYPE: &str = "SPUSBHostDataType";
+const USB_HOST_PROFILE: &[&str] = &["system_profiler", USB_HOST_TYPE, "-json"];
+/// The USB bus as earlier macOS lists it. Current macOS still answers it, with an empty list.
+const USB_LEGACY_PROFILE: &[&str] = &["system_profiler", "SPUSBDataType", "-json"];
 const THUNDERBOLT_PROFILE: &[&str] = &["system_profiler", "SPThunderboltDataType", "-json"];
 const SYSCTL_FORWARD: &[&str] = &["sysctl", "-n", "net.inet.ip.forwarding"];
 const NETSTAT_ROUTES: &[&str] = &["netstat", "-rn", "-f", "inet"];
@@ -62,12 +67,13 @@ fn ifconfig_address(text: &str) -> Option<Address> {
 const MAC_NCM_PRODUCTS: [&str; 3] = ["0x1902", "0x1903", "0x1905"];
 const APPLE_VENDOR: &str = "0x05ac";
 
-/// Names of Mac network functions that `system_profiler SPUSBDataType -json` lists, however deeply
-/// nested under hubs.
+/// Names of Mac network functions that `system_profiler` lists on the USB bus, however deeply
+/// nested under hubs, in either schema: `vendor_id` and `product_id` on earlier macOS,
+/// `USBDeviceKeyVendorID` and `USBDeviceKeyProductID` on current macOS.
 ///
-/// HYPOTHESIS, not verified against a blocked accessory: the JSON field names are those
-/// `system_profiler` uses for every USB device, and the product ids are the Mac NCM ids the
-/// Spark-side driver work found. Whether a device waiting for approval appears here at all is not
+/// HYPOTHESIS, not verified against a blocked accessory: both schemas were read from real
+/// output for an attached, usable device, and the product ids are the Mac NCM ids the Spark-side
+/// driver work found. Whether a device waiting for approval appears here at all is not
 /// documented; `docs/macos-accessory-prompts.md` says what capture would settle it.
 fn mac_usb_functions(profile: &serde_json::Value) -> Vec<String> {
     fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
@@ -78,8 +84,12 @@ fn mac_usb_functions(profile: &serde_json::Value) -> Vec<String> {
                     .and_then(|v| v.as_str())
                     .map(str::to_lowercase)
             };
-            let vendor = id("vendor_id").unwrap_or_default();
-            let product = id("product_id").unwrap_or_default();
+            let vendor = id("vendor_id")
+                .or_else(|| id("USBDeviceKeyVendorID"))
+                .unwrap_or_default();
+            let product = id("product_id")
+                .or_else(|| id("USBDeviceKeyProductID"))
+                .unwrap_or_default();
             if vendor.contains(APPLE_VENDOR) && MAC_NCM_PRODUCTS.contains(&product.as_str()) {
                 found.push(
                     object
@@ -195,7 +205,16 @@ impl<S: System> MacBackend<S> {
         if usb_ports > 0 {
             return Ok(Vec::new());
         }
-        let usb = serde_json::from_str(&self.run(USB_PROFILE)?)
+        let profile = if self
+            .run(DATA_TYPES)?
+            .lines()
+            .any(|l| l.trim() == USB_HOST_TYPE)
+        {
+            USB_HOST_PROFILE
+        } else {
+            USB_LEGACY_PROFILE
+        };
+        let usb = serde_json::from_str(&self.run(profile)?)
             .map_err(|e| BackendError(format!("system_profiler usb: {e}")))?;
         Ok(mac_usb_functions(&usb))
     }
@@ -305,7 +324,9 @@ impl<S: System> Backend for MacBackend<S> {
             Capture::command("bridge-info", &["networksetup", "-getinfo", BRIDGE_PORT]),
             // What a blocked accessory looks like is not documented (docs/macos-accessory-prompts.md),
             // so the capture takes every view of the USB bus that could show it.
-            Capture::command("usb-profile.json", USB_PROFILE),
+            Capture::command("data-types", DATA_TYPES),
+            Capture::command("usb-profile.json", USB_LEGACY_PROFILE),
+            Capture::command("usb-host-profile.json", USB_HOST_PROFILE),
             Capture::command("ioreg-usb", &["ioreg", "-p", "IOUSB", "-l", "-w0"]),
             Capture::command(
                 "usb-log",
@@ -464,10 +485,19 @@ mod tests {
     /// function under a hub. Not captured from a real blocked accessory.
     const USB_WITH_MAC: &str = r#"{"SPUSBDataType":[{"_name":"USB31Bus","_items":[{"_name":"USB3.1 Hub","vendor_id":"0x05e3","product_id":"0x0626","_items":[{"_name":"Mac","vendor_id":"apple_vendor_id 0x05ac","product_id":"0x1905"}]}]}]}"#;
     const USB_EMPTY: &str = r#"{"SPUSBDataType":[]}"#;
+    /// The shape current macOS prints for the USB bus, read from a real Mac with a second Mac
+    /// attached over USB-C (serial numbers and locations removed). The device was usable, not
+    /// waiting for approval, so this shows the schema and not what a blocked accessory looks like.
+    const USB_HOST_WITH_MAC: &str = r#"{"SPUSBHostDataType":[{"_items":[{"_name":"Mac","USBDeviceKeyLinkSpeed":"480 Mb/s","USBDeviceKeyProductID":"0x1905","USBDeviceKeyProductVersion":"0x1509","USBDeviceKeyVendorID":"0x05ac","USBDeviceKeyVendorName":"Apple Inc.","USBKeyHardwareType":"Removable"}],"_name":"USB Host Controller"}]}"#;
+    /// `system_profiler -listDataTypes` on a Mac that lists the host-controller view.
+    const DATA_TYPES_WITH_HOST: &str =
+        "Available Datatypes:\nSPParallelATADataType\nSPUSBHostDataType\nSPWWANDataType\n";
 
     struct Fake {
         adapters: std::collections::BTreeMap<String, String>,
         usb: String,
+        /// The host-controller view of the USB bus, on a Mac that lists one.
+        host_usb: Option<String>,
         ifconfig: String,
         getinfo: String,
         ran: Vec<String>,
@@ -478,6 +508,7 @@ mod tests {
             Fake {
                 adapters: std::collections::BTreeMap::new(),
                 usb: USB_EMPTY.into(),
+                host_usb: None,
                 ifconfig: IFCONFIG_MANUAL.into(),
                 getinfo: GETINFO_MANUAL.into(),
                 ran: Vec::new(),
@@ -504,6 +535,15 @@ mod tests {
                 }
                 ["system_profiler", "SPThunderboltDataType", "-json"] => Ok(PROFILE.into()),
                 ["system_profiler", "SPUSBDataType", "-json"] => Ok(self.usb.clone()),
+                ["system_profiler", "-listDataTypes"] if self.host_usb.is_some() => {
+                    Ok(DATA_TYPES_WITH_HOST.into())
+                }
+                ["system_profiler", "-listDataTypes"] => {
+                    Ok("Available Datatypes:\nSPUSBDataType\n".into())
+                }
+                ["system_profiler", "SPUSBHostDataType", "-json"] => {
+                    self.host_usb.clone().ok_or("no such data type".to_owned())
+                }
                 ["ifconfig", _] => Ok(String::new()),
                 ["sysctl", "-n", "net.inet.ip.forwarding"] => Ok("0\n".into()),
                 ["netstat", "-rn", "-f", "inet"] => Ok(NETSTAT.into()),
@@ -698,6 +738,30 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_function_is_found_in_the_schema_current_macos_prints() {
+        let mut fake = Fake::manual();
+        fake.host_usb = Some(USB_HOST_WITH_MAC.into());
+        // The earlier view is empty on that macOS, as it is on a real current Mac.
+        fake.usb = USB_EMPTY.into();
+        let mut backend = MacBackend::new(fake);
+        assert_eq!(
+            backend.inventory().unwrap().blocked_accessories,
+            vec!["Mac".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_earlier_view_is_read_when_the_host_controller_view_is_not_listed() {
+        let mut fake = Fake::manual();
+        fake.usb = USB_WITH_MAC.into();
+        let mut backend = MacBackend::new(fake);
+        assert_eq!(
+            backend.inventory().unwrap().blocked_accessories,
+            vec!["Mac".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_usb_hardware_port_means_the_function_is_usable_not_blocked() {
         struct WithUsbPort(Fake);
         impl System for WithUsbPort {
@@ -848,7 +912,9 @@ mod tests {
                 .any(|c| matches!(c, Capture::Command { name: n, .. } if n == name))
         };
         for name in [
+            "data-types",
             "usb-profile.json",
+            "usb-host-profile.json",
             "ioreg-usb",
             "usb-log",
             "hardware-ports",

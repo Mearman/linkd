@@ -29,6 +29,10 @@ impl<B: Backend> Backend for Declared<B> {
                 interface.medium = Some(link.medium.into());
             }
         }
+        // The operator said what these are, so nothing about them is left to find out.
+        inventory
+            .returnable
+            .retain(|name| !self.links.iter().any(|l| &l.interface == name));
         Ok(inventory)
     }
 
@@ -57,6 +61,7 @@ mod tests {
         fn inventory(&mut self) -> Result<Inventory, BackendError> {
             Ok(Inventory {
                 interfaces: self.0.clone(),
+                returnable: self.0.iter().map(|i| i.name.clone()).collect(),
                 ..Inventory::default()
             })
         }
@@ -108,6 +113,12 @@ mod tests {
         assert_eq!(medium("veth0"), Some(Medium::DirectEthernet));
         assert_eq!(medium("decoy0"), None, "an undeclared interface stays out");
         assert_eq!(medium("enx1"), Some(Medium::UsbNcm));
+    }
+
+    #[test]
+    fn a_declared_interface_is_never_given_back_to_the_network_manager() {
+        let inventory = declared(&["veth0"]).inventory().unwrap();
+        assert_eq!(inventory.returnable, ["decoy0", "enx1"]);
     }
 
     #[test]

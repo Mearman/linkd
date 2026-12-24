@@ -493,9 +493,11 @@ impl<S: System> Backend for MacBackend<S> {
             Action::AddSpreadRoute(_) | Action::RemoveSpreadRoute(_) => Err(BackendError(
                 "macOS routes a destination through one gateway, so it cannot spread flows".into(),
             )),
-            Action::MarkUnmanaged { interface } => Err(BackendError(format!(
-                "macOS has no network manager to leave {interface} alone"
-            ))),
+            Action::MarkUnmanaged { interface } | Action::ReturnToManager { interface } => {
+                Err(BackendError(format!(
+                    "macOS has no network manager to leave {interface} alone"
+                )))
+            }
         }
     }
 }

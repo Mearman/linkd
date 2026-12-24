@@ -140,6 +140,10 @@ pub struct Inventory {
     /// Peer devices the backend can see on a port but that expose no network function, typically
     /// because macOS is waiting for the user to approve the accessory.
     pub blocked_accessories: Vec<String>,
+    /// Interfaces linkd told the network manager to leave alone and that could equally be on a LAN,
+    /// so they are given back when no peer is on them. An interface that is only ever a cable, by
+    /// its kind or by the operator's configuration, is not listed.
+    pub returnable: Vec<String>,
 }
 
 /// A change a backend must apply.
@@ -151,6 +155,11 @@ pub enum Action {
     },
     /// Stop the network manager reconfiguring the interface.
     MarkUnmanaged {
+        interface: String,
+    },
+    /// Undo [`Action::MarkUnmanaged`] and [`Action::AssignLinkLocal`] on an interface no peer is on,
+    /// so the network manager runs it again.
+    ReturnToManager {
         interface: String,
     },
     /// Turn IP forwarding on or off for the whole host.

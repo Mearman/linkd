@@ -121,6 +121,14 @@ fn spread_arguments(route: &SpreadRoute) -> Vec<String> {
     argv
 }
 
+/// The drop-in that tells NetworkManager to leave an interface alone. Its presence is the record that
+/// linkd took the interface, so it outlives the daemon.
+fn unmanaged_drop_in(interface: &str) -> String {
+    format!("/etc/NetworkManager/conf.d/90-linkd-{interface}.conf")
+}
+
+const NM_RELOAD: &[&str] = &["nmcli", "general", "reload", "conf"];
+
 /// Linux backend for one machine.
 pub struct LinuxBackend<S: System> {
     system: S,
@@ -299,6 +307,13 @@ impl<S: System> Backend for LinuxBackend<S> {
                         && (state.starts_with("connected") || state.starts_with("connecting"))
                 })
         };
+        let returnable = addrs
+            .iter()
+            .map(|entry| entry.ifname.clone())
+            .filter(|name| {
+                self.system.read(&unmanaged_drop_in(name)).is_some() && self.medium(name).is_none()
+            })
+            .collect();
         let interfaces = addrs
             .into_iter()
             .map(|entry| {
@@ -405,6 +420,7 @@ impl<S: System> Backend for LinuxBackend<S> {
             forwarding,
             routes,
             spread,
+            returnable,
             ..Inventory::default()
         })
     }
@@ -451,6 +467,10 @@ impl<S: System> Backend for LinuxBackend<S> {
                     &format!("/sys/class/net/{interface}/{file}"),
                 ));
             }
+            captures.push(Capture::file(
+                &format!("net-{interface}/nm-drop-in"),
+                &unmanaged_drop_in(&interface),
+            ));
             captures.push(Capture::command(
                 &format!("ethtool-{interface}"),
                 &["ethtool", &interface],
@@ -614,13 +634,10 @@ impl<S: System> Backend for LinuxBackend<S> {
                 Ok(undo)
             }
             Action::MarkUnmanaged { interface } => {
-                let path = format!("/etc/NetworkManager/conf.d/90-linkd-{interface}.conf");
+                let path = unmanaged_drop_in(interface);
                 let undo = Undo {
                     action: action.clone(),
-                    steps: vec![
-                        command(&["rm", "-f", &path]),
-                        command(&["nmcli", "general", "reload", "conf"]),
-                    ],
+                    steps: vec![command(&["rm", "-f", &path]), command(NM_RELOAD)],
                 };
                 self.journal(&undo)?;
                 self.system
@@ -629,14 +646,56 @@ impl<S: System> Backend for LinuxBackend<S> {
                         &format!("[keyfile]\nunmanaged-devices=interface-name:{interface}\n"),
                     )
                     .map_err(BackendError)?;
-                self.system
-                    .run(&["nmcli", "general", "reload", "conf"])
-                    .map_err(BackendError)?;
+                self.system.run(NM_RELOAD).map_err(BackendError)?;
                 // NetworkManager sets an interface down when it lets go of it, and has done so by the
                 // time the reload returns.
                 self.system
                     .run(&["ip", "link", "set", "dev", interface, "up"])
                     .map_err(BackendError)?;
+                Ok(undo)
+            }
+            Action::ReturnToManager { interface } => {
+                let address = link_local_address(&self.machine, interface);
+                let cidr = format!("{address}/{LINK_LOCAL_PREFIX}");
+                let addrs: Vec<IpAddrEntry> =
+                    serde_json::from_str(&self.system.run(IP_ADDR).map_err(BackendError)?)
+                        .map_err(|e| BackendError(format!("ip -j addr: {e}")))?;
+                let addressed = addrs
+                    .iter()
+                    .filter(|entry| entry.ifname == *interface)
+                    .flat_map(|entry| &entry.addr_info)
+                    .any(|a| a.local == address.to_string());
+                // Reverting runs the entries of the earlier changes after this one. They delete the
+                // address, which fails if it is not there, and the drop-in, which does not, so only
+                // the address has to be put back for them.
+                let undo = Undo {
+                    action: action.clone(),
+                    steps: if addressed {
+                        vec![command(&["ip", "addr", "replace", &cidr, "dev", interface])]
+                    } else {
+                        Vec::new()
+                    },
+                };
+                self.journal(&undo)?;
+                // The address goes first: NetworkManager takes an interface that already has one as
+                // configured by someone else, and does not ask for a lease on it.
+                if addressed {
+                    self.system
+                        .run(&["ip", "addr", "del", &cidr, "dev", interface])
+                        .map_err(BackendError)?;
+                }
+                // NetworkManager stops trying a profile that has failed often enough, as it does while
+                // the cable leads to a peer, until it sees the carrier change. The cable was changed
+                // while it was not looking, so it is shown the carrier coming back now.
+                let link = |state| ["ip", "link", "set", "dev", interface, state];
+                self.system.run(&link("down")).map_err(BackendError)?;
+                self.system
+                    .run(&["rm", "-f", &unmanaged_drop_in(interface)])
+                    .map_err(BackendError)?;
+                let reloaded = self.system.run(NM_RELOAD);
+                // Also when the reload failed, or the interface would stay down.
+                self.system.run(&link("up")).map_err(BackendError)?;
+                reloaded.map_err(BackendError)?;
                 Ok(undo)
             }
         }
@@ -1315,6 +1374,83 @@ mod tests {
             events[unmanage + 1..unmanage + 3],
             ["nmcli general reload conf", "ip link set dev enp3s0 up"],
             "the network manager sets the NIC down when it lets go of it"
+        );
+    }
+
+    const DROP_IN: &str = "/etc/NetworkManager/conf.d/90-linkd-enp3s0.conf";
+
+    /// A plain NIC as linkd leaves it once it has taken it, holding the address linkd gives it.
+    fn taken_nic() -> LinuxBackend<Fake> {
+        let mut backend = LinuxBackend::new(plain_nic("", "disconnected", ""), "host");
+        reconcile(&mut backend).unwrap();
+        let address = link_local_address("host", "enp3s0");
+        backend.system.ip_addr = format!(
+            r#"[{{"ifname":"enp3s0","operstate":"UP","addr_info":[{{"family":"inet","local":"{address}","prefixlen":16}}]}}]"#
+        );
+        backend.system.nmcli = "enp3s0:unmanaged\n".into();
+        backend.system.events.clear();
+        backend
+    }
+
+    #[test]
+    fn a_plain_nic_linkd_took_from_the_network_manager_can_be_returned() {
+        let mut backend = taken_nic();
+        assert_eq!(backend.inventory().unwrap().returnable, ["enp3s0"]);
+        let untouched = inventory_of(plain_nic(OWN, "unmanaged", ""));
+        assert!(
+            untouched.returnable.is_empty(),
+            "someone else told the network manager to leave this one"
+        );
+        // A link that its driver says is a cable has no LAN to go back to.
+        let mut ncm = LinuxBackend::new(Fake::spark("10000\n"), "spark");
+        reconcile(&mut ncm).unwrap();
+        assert!(ncm.inventory().unwrap().returnable.is_empty());
+    }
+
+    #[test]
+    fn returning_a_nic_takes_linkds_address_off_before_the_network_manager_sees_it() {
+        let mut backend = taken_nic();
+        let cidr = format!("{}/16", link_local_address("host", "enp3s0"));
+        backend
+            .apply(&Action::ReturnToManager {
+                interface: "enp3s0".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            backend.system.events,
+            [
+                format!("write {JOURNAL_PATH}"),
+                format!("ip addr del {cidr} dev enp3s0"),
+                "ip link set dev enp3s0 down".to_owned(),
+                format!("rm -f {DROP_IN}"),
+                "nmcli general reload conf".to_owned(),
+                "ip link set dev enp3s0 up".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reverting_after_a_return_never_deletes_an_address_that_is_not_there() {
+        let mut backend = taken_nic();
+        let cidr = format!("{}/16", link_local_address("host", "enp3s0"));
+        backend
+            .apply(&Action::ReturnToManager {
+                interface: "enp3s0".into(),
+            })
+            .unwrap();
+        backend.system.events.clear();
+        assert_eq!(
+            journal::revert(&mut backend.system, JOURNAL_PATH).unwrap(),
+            3
+        );
+        assert_eq!(
+            backend.system.events[..4],
+            [
+                format!("ip addr replace {cidr} dev enp3s0"),
+                format!("ip addr del {cidr} dev enp3s0"),
+                format!("rm -f {DROP_IN}"),
+                "nmcli general reload conf".to_owned(),
+            ]
         );
     }
 

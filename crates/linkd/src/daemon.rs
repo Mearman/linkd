@@ -5,13 +5,14 @@
 //! forwarding and routes to what the node computes. It owns no sockets, so it is tested with
 //! fakes.
 
+use crate::handover::{Handover, LeavingAlone};
 use crate::{Node, Send};
 use link_core::bundle::{self, Decision, Measurement};
 use link_core::probe::{Health, Sample};
 use link_core::reconcile::{
     Backend, BackendError, Undo, reconcile, reconcile_routing_with_ownership,
 };
-use link_core::{Diagnosis, Inventory, Medium};
+use link_core::{Action, Diagnosis, Inventory, Medium};
 use link_status::{InterfaceStatus, NeighbourStatus, Status};
 use std::collections::BTreeMap;
 
@@ -84,6 +85,8 @@ pub struct Daemon<B: Backend, P: Prober> {
     forwarding_owned: bool,
     diagnoses: Vec<Diagnosis>,
     round_failure: Option<String>,
+    /// Which NICs go back to the network manager, and when.
+    handover: Handover,
     /// What the last tick read from the host.
     inventory: Inventory,
     /// Whether an interface the backend reports as a shared LAN or Wi-Fi segment is joined.
@@ -103,6 +106,7 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             forwarding_owned: false,
             diagnoses: Vec::new(),
             round_failure: None,
+            handover: Handover::default(),
             inventory: Inventory::default(),
             lan_discovery: false,
             measurements: BTreeMap::new(),
@@ -203,8 +207,17 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
     }
 
     fn round(&mut self, out: &mut Vec<Send>) -> Result<(), BackendError> {
-        self.diagnoses = reconcile(&mut self.backend)?.diagnoses;
-        self.inventory = self.backend.inventory()?;
+        self.handover.observe(&self.backend.inventory()?);
+        let left_alone = self.handover.left_alone();
+        let mut backend = LeavingAlone {
+            backend: &mut self.backend,
+            names: &left_alone,
+        };
+        self.diagnoses = reconcile(&mut backend)?.diagnoses;
+        self.inventory = backend.inventory()?;
+        // The interface is dropped if its cable went since the first read, so what was found out about
+        // that cable goes too.
+        self.handover.observe(&self.inventory);
         let inventory = &self.inventory;
         self.prober.observe(inventory);
         // The interfaces follow the host: a cable plugged in later is joined, and one that went
@@ -261,6 +274,15 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         if self.ticks.is_multiple_of(REFRESH_TICKS) {
             out.extend(self.node.advertise());
         }
+        for interface in self.handover.tick(&self.inventory, |interface| {
+            self.node.hears_link_local_peer(interface)
+        }) {
+            self.backend.apply(&Action::ReturnToManager {
+                interface: interface.clone(),
+            })?;
+            self.handover.returned(&interface);
+        }
+        let left_alone = self.handover.left_alone();
         let spreading = self.backend.spreading();
         for (peer, measurement) in &self.measurements {
             self.node.set_spreading(
@@ -269,7 +291,10 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             );
         }
         let outcome = reconcile_routing_with_ownership(
-            &mut self.backend,
+            &mut LeavingAlone {
+                backend: &mut self.backend,
+                names: &left_alone,
+            },
             &self.node.desired_routing(),
             self.forwarding_owned,
         );
@@ -288,10 +313,8 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
     fn note_forwarding(&mut self, applied: &[Undo]) {
         for undo in applied {
             match undo.action {
-                link_core::Action::SetForwarding { enabled: true } => self.forwarding_owned = true,
-                link_core::Action::SetForwarding { enabled: false } => {
-                    self.forwarding_owned = false
-                }
+                Action::SetForwarding { enabled: true } => self.forwarding_owned = true,
+                Action::SetForwarding { enabled: false } => self.forwarding_owned = false,
                 _ => {}
             }
         }
@@ -301,10 +324,11 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::handover::{HANDOVER_TICKS, NEGOTIATION_TICKS};
     use ed25519_dalek::SigningKey;
     use link_core::probe::{FAILURES_TO_DOWN, SUCCESSES_TO_UP};
     use link_core::reconcile::{Spreading, Undo};
-    use link_core::{Action, Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
+    use link_core::{Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
     use link_proto::{Hello, Message, seal};
     use std::net::Ipv4Addr;
 
@@ -318,10 +342,32 @@ pub(crate) mod tests {
         pub(crate) spreading: Option<Spreading>,
         /// A cable that went away after the inventory was read: a route through it is refused.
         pub(crate) vanished: Option<String>,
+        /// The carrier of every interface goes at this many reads of the inventory from now.
+        pub(crate) unplugged_at_read: Option<u32>,
+        /// The carrier of every interface comes back at this many reads from now.
+        pub(crate) renegotiated_at_read: Option<u32>,
     }
 
     impl Backend for Host {
         fn inventory(&mut self) -> Result<Inventory, BackendError> {
+            self.unplugged_at_read = match self.unplugged_at_read {
+                Some(1) => {
+                    for interface in &mut self.inventory.interfaces {
+                        interface.carrier = false;
+                    }
+                    None
+                }
+                reads => reads.map(|n| n - 1),
+            };
+            self.renegotiated_at_read = match self.renegotiated_at_read {
+                Some(1) => {
+                    for interface in &mut self.inventory.interfaces {
+                        interface.carrier = true;
+                    }
+                    None
+                }
+                reads => reads.map(|n| n - 1),
+            };
             Ok(self.inventory.clone())
         }
         fn apply(&mut self, action: &Action) -> Result<Undo, BackendError> {
@@ -339,7 +385,17 @@ pub(crate) mod tests {
                 Action::RemoveRoute(r) => self.inventory.routes.retain(|x| x != r),
                 Action::AddSpreadRoute(r) => self.inventory.spread.push(r.clone()),
                 Action::RemoveSpreadRoute(r) => self.inventory.spread.retain(|x| x != r),
-                _ => {}
+                Action::MarkUnmanaged { interface } => {
+                    self.nic(interface).manager_owned = false;
+                    self.renegotiate(interface);
+                    self.inventory.returnable.push(interface.clone());
+                }
+                Action::ReturnToManager { interface } => {
+                    self.nic(interface).manager_owned = true;
+                    self.renegotiate(interface);
+                    self.inventory.returnable.retain(|x| x != interface);
+                }
+                Action::AssignLinkLocal { .. } => {}
             }
             self.applied.push(action.clone());
             Ok(Undo {
@@ -349,6 +405,33 @@ pub(crate) mod tests {
         }
         fn spreading(&self) -> Option<Spreading> {
             self.spreading
+        }
+    }
+
+    impl Host {
+        fn nic(&mut self, name: &str) -> &mut Interface {
+            self.inventory
+                .interfaces
+                .iter_mut()
+                .find(|i| i.name == name)
+                .unwrap()
+        }
+
+        /// The link was set down and up, and a physical NIC is without a carrier until it has
+        /// negotiated with the far end again: several ticks, each of a few reads.
+        fn renegotiate(&mut self, interface: &str) {
+            self.nic(interface).carrier = false;
+            self.renegotiated_at_read = Some(15);
+        }
+
+        /// How often each interface was taken from the network manager and given back.
+        fn handovers(&self) -> (usize, usize) {
+            let count =
+                |wanted: fn(&Action) -> bool| self.applied.iter().filter(|a| wanted(a)).count();
+            (
+                count(|a| matches!(a, Action::MarkUnmanaged { .. })),
+                count(|a| matches!(a, Action::ReturnToManager { .. })),
+            )
         }
     }
 
@@ -387,6 +470,8 @@ pub(crate) mod tests {
             applied: Vec::new(),
             spreading: None,
             vanished: None,
+            unplugged_at_read: None,
+            renegotiated_at_read: None,
         }
     }
 
@@ -633,6 +718,125 @@ pub(crate) mod tests {
             !d.backend.inventory.forwarding,
             "linkd turned forwarding on, so it turns it off once A relays for nobody"
         );
+    }
+
+    /// A daemon on a host with one plain NIC that the network manager runs and has given up on.
+    fn on_a_plain_nic() -> Daemon<Host, Script> {
+        let mut d = daemon(vec![Sample::Reached { mbps: 1_000 }]);
+        let nic = d.backend.nic("bridge0");
+        nic.medium = Some(Medium::DirectEthernet);
+        nic.manager_owned = true;
+        d
+    }
+
+    fn ticks(d: &mut Daemon<Host, Script>, count: u32) {
+        for _ in 0..count {
+            d.tick().unwrap();
+        }
+    }
+
+    /// Ticks until the NIC has been taken and given back this often, and returns how many it took.
+    fn ticks_until(d: &mut Daemon<Host, Script>, handovers: (usize, usize)) -> u32 {
+        for count in 1..=3 * HANDOVER_TICKS {
+            d.tick().unwrap();
+            if d.backend.handovers() == handovers {
+                return count;
+            }
+        }
+        panic!("{:?}, not {handovers:?}", d.backend.handovers());
+    }
+
+    #[test]
+    fn a_nic_with_no_peer_goes_back_to_the_network_manager_once_for_each_cable() {
+        let mut d = on_a_plain_nic();
+        assert_eq!(ticks_until(&mut d, (1, 0)), 1, "taken at once");
+        assert!(ticks_until(&mut d, (1, 1)) >= HANDOVER_TICKS, "given back");
+
+        // The network manager has it, and is not interrupted while it asks for a lease.
+        ticks(&mut d, HANDOVER_TICKS - 1);
+        assert_eq!(d.backend.handovers(), (1, 1));
+        assert!(d.node.interfaces().is_empty(), "and no hello is sent on it");
+
+        // It got none, so linkd takes the NIC again and this time keeps it, though the link went
+        // down and up both times it changed hands.
+        ticks(&mut d, 8 * HANDOVER_TICKS);
+        assert_eq!(d.backend.handovers(), (2, 1));
+        assert_eq!(d.node.interfaces(), ["bridge0"]);
+
+        // Another cable is another question.
+        d.backend.nic("bridge0").carrier = false;
+        ticks(&mut d, 1);
+        d.backend.nic("bridge0").carrier = true;
+        ticks_until(&mut d, (2, 2));
+    }
+
+    #[test]
+    fn a_cable_that_stays_out_after_the_nic_changed_hands_is_noticed() {
+        let mut d = on_a_plain_nic();
+        ticks_until(&mut d, (1, 1));
+        ticks_until(&mut d, (2, 1));
+        d.backend.renegotiated_at_read = None;
+        ticks(&mut d, NEGOTIATION_TICKS + 1);
+        d.backend.nic("bridge0").carrier = true;
+        ticks_until(&mut d, (2, 2));
+    }
+
+    #[test]
+    fn a_nic_a_peer_was_heard_on_is_kept_while_its_cable_is_in() {
+        let mut d = on_a_plain_nic();
+        ticks(&mut d, HANDOVER_TICKS - 1);
+        d.receive("bridge0", &hello_from_b(1));
+        // The peer restarts or stops: the cable still leads to it.
+        ticks(&mut d, 3 * HANDOVER_TICKS);
+        assert_eq!(d.backend.handovers(), (1, 0));
+    }
+
+    #[test]
+    fn a_hello_read_after_its_cable_went_is_not_a_peer_on_the_next_one() {
+        let mut d = on_a_plain_nic();
+        d.tick().unwrap();
+        d.receive("bridge0", &hello_from_b(1));
+        d.backend.nic("bridge0").carrier = false;
+        d.tick().unwrap();
+        // It was waiting in the socket when the carrier went.
+        d.receive("bridge0", &hello_from_b(2));
+        assert!(d.node.neighbours().is_empty());
+        d.backend.nic("bridge0").carrier = true;
+        ticks_until(&mut d, (1, 1));
+    }
+
+    #[test]
+    fn a_cable_changed_between_two_ticks_is_a_new_cable_whichever_read_saw_it_go() {
+        // The reads a tick makes before it decides which interfaces it has.
+        for read in 1..=3 {
+            let mut d = on_a_plain_nic();
+            d.tick().unwrap();
+            d.receive("bridge0", &hello_from_b(1));
+            d.tick().unwrap();
+            d.backend.unplugged_at_read = Some(read);
+            d.tick().unwrap();
+            assert!(d.node.neighbours().is_empty(), "read {read}");
+            d.backend.nic("bridge0").carrier = true;
+            ticks_until(&mut d, (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_peer_with_an_address_on_a_lan_does_not_make_the_nic_a_cable() {
+        let mut d = on_a_plain_nic();
+        d.tick().unwrap();
+        d.receive(
+            "bridge0",
+            &seal(
+                &Message::Hello(Hello {
+                    machine: "B".into(),
+                    seq: 1,
+                    address: Some(Ipv4Addr::new(192, 0, 2, 2)),
+                }),
+                &key(2),
+            ),
+        );
+        ticks_until(&mut d, (1, 1));
     }
 
     #[test]

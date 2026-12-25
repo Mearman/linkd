@@ -567,6 +567,91 @@ mod tests {
         assert!(events.iter().any(|e| e.kind == LinkEventKind::DegradedEcn));
     }
 
+    /// Gives a host an inventory of interfaces, each with or without carrier, and returns the link
+    /// events that causes, in the order of the interfaces' names.
+    async fn link_events(
+        disc: &LinkdUnderlayDiscovery,
+        host: HostId,
+        interfaces: &[(&str, bool)],
+    ) -> Vec<(String, LinkEventKind)> {
+        let interfaces = interfaces
+            .iter()
+            .map(|(name, carrier)| Interface {
+                carrier: *carrier,
+                ..interface(name, Some(Medium::UsbNcm), Ipv4Addr::new(169, 254, 5, 1))
+            })
+            .collect();
+        disc.update_inventory(
+            host,
+            Inventory {
+                interfaces,
+                ..Inventory::default()
+            },
+        )
+        .await;
+        let events = disc.subscribe_link_events().await.unwrap();
+        let mut events: Vec<_> = events
+            .into_iter()
+            .map(|event| (event.underlay_id, event.kind))
+            .collect();
+        events.sort_by(|a, b| a.0.cmp(&b.0));
+        events
+    }
+
+    fn event(name: &str, kind: LinkEventKind) -> (String, LinkEventKind) {
+        (name.to_owned(), kind)
+    }
+
+    #[tokio::test]
+    async fn an_interface_that_leaves_the_inventory_goes_down_once_and_up_when_it_returns() {
+        use LinkEventKind::{Down, Up};
+        let disc = LinkdUnderlayDiscovery::new();
+        let host = HostId([5u8; 32]);
+        let both = [("cable0", true), ("cable1", true)];
+        let up = [event("cable0", Up), event("cable1", Up)];
+        assert_eq!(link_events(&disc, host, &both).await, up);
+        let down = [event("cable0", Down), event("cable1", Down)];
+        assert_eq!(link_events(&disc, host, &[]).await, down);
+        assert_eq!(link_events(&disc, host, &[]).await, []);
+        assert_eq!(link_events(&disc, host, &both).await, up);
+        let one = [("cable1", true)];
+        assert_eq!(
+            link_events(&disc, host, &one).await,
+            [event("cable0", Down)],
+            "the interface that stays has no event"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interface_that_was_not_up_leaves_the_inventory_without_an_event() {
+        use LinkEventKind::{Down, Up};
+        let disc = LinkdUnderlayDiscovery::new();
+        let host = HostId([6u8; 32]);
+        assert_eq!(link_events(&disc, host, &[("cable0", false)]).await, []);
+        assert_eq!(link_events(&disc, host, &[]).await, []);
+
+        // It lost its carrier before it left, and that was the one `Down`.
+        let up = link_events(&disc, host, &[("cable0", true)]).await;
+        assert_eq!(up, [event("cable0", Up)]);
+        let down = link_events(&disc, host, &[("cable0", false)]).await;
+        assert_eq!(down, [event("cable0", Down)]);
+        assert_eq!(link_events(&disc, host, &[]).await, []);
+    }
+
+    #[tokio::test]
+    async fn an_interface_goes_down_only_on_the_host_whose_inventory_it_left() {
+        use LinkEventKind::{Down, Up};
+        let disc = LinkdUnderlayDiscovery::new();
+        let (here, there) = (HostId([7u8; 32]), HostId([8u8; 32]));
+        let cable = [("cable0", true)];
+        assert_eq!(
+            link_events(&disc, here, &cable).await,
+            [event("cable0", Up)]
+        );
+        assert_eq!(link_events(&disc, there, &[]).await, []);
+        assert_eq!(link_events(&disc, here, &[]).await, [event("cable0", Down)]);
+    }
+
     #[tokio::test]
     async fn darwin_bridge_inventory_classifies_thunderbolt_and_sub2ms_site() {
         let disc = LinkdUnderlayDiscovery::new();

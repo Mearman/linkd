@@ -2,7 +2,7 @@
 //! Fabric `UnderlayDiscovery` adapter over `link-core` physical interface inventories,
 //! endpoint-local EWMA probes, and implicit `/56` / `< 2 ms` / ECN topology inference.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use async_trait::async_trait;
@@ -59,30 +59,37 @@ impl LinkdUnderlayDiscovery {
         Self::default()
     }
 
-    /// Update a host's physical link inventory from `link-core` and emit link-up/down events.
+    /// Replaces a host's physical link inventory with one from `link-core` and queues a link event for
+    /// each interface that came up or went down, which [`UnderlayDiscovery::subscribe_link_events`]
+    /// returns.
+    ///
+    /// An interface is up while the host's inventory lists it with carrier. The inventory is the whole
+    /// of what the host has, so an interface that is absent, such as an unplugged adapter, is down:
+    ///
+    /// - [`LinkEventKind::Down`] when it was up and has now lost its carrier or left the inventory.
+    /// - [`LinkEventKind::Up`] when it was not up and now is, also when it returns.
+    /// - No event when that did not change, so an interface that was never up leaves without one.
+    ///
+    /// The events of one call have the `Down` ones first, each kind in the order of the interfaces'
+    /// names. A host's first inventory is compared with an empty one.
     pub async fn update_inventory(&self, host_id: HostId, inventory: Inventory) {
         let mut new_events = Vec::new();
         {
             let mut hosts = self.hosts.lock().await;
-            let prev = hosts.get(&host_id).map(|h| h.inventory.clone());
-            for iface in &inventory.interfaces {
-                let was_up = prev
-                    .as_ref()
-                    .and_then(|inv| inv.interfaces.iter().find(|i| i.name == iface.name))
-                    .is_some_and(|i| i.carrier);
-                if iface.carrier && !was_up {
-                    new_events.push(LinkEvent {
-                        underlay_id: iface.name.clone(),
-                        kind: LinkEventKind::Up,
-                        observed_at_boot: BootTime::now(),
-                    });
-                } else if !iface.carrier && was_up {
-                    new_events.push(LinkEvent {
-                        underlay_id: iface.name.clone(),
-                        kind: LinkEventKind::Down,
-                        observed_at_boot: BootTime::now(),
-                    });
-                }
+            let was_up = hosts
+                .get(&host_id)
+                .map(|host| interfaces_up(&host.inventory))
+                .unwrap_or_default();
+            let is_up = interfaces_up(&inventory);
+            for (names, kind) in [
+                (was_up.difference(&is_up), LinkEventKind::Down),
+                (is_up.difference(&was_up), LinkEventKind::Up),
+            ] {
+                new_events.extend(names.map(|name| LinkEvent {
+                    underlay_id: (*name).to_owned(),
+                    kind,
+                    observed_at_boot: BootTime::now(),
+                }));
             }
             hosts.entry(host_id).or_default().inventory = inventory;
         }
@@ -278,6 +285,16 @@ impl link_core::system::System for OsSystem {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// The names of the interfaces an inventory lists with carrier.
+fn interfaces_up(inventory: &Inventory) -> BTreeSet<&str> {
+    inventory
+        .interfaces
+        .iter()
+        .filter(|interface| interface.carrier)
+        .map(|interface| interface.name.as_str())
+        .collect()
 }
 
 fn ewma_f64(prev: f64, sample: f64) -> f64 {
@@ -568,7 +585,7 @@ mod tests {
     }
 
     /// Gives a host an inventory of interfaces, each with or without carrier, and returns the link
-    /// events that causes, in the order of the interfaces' names.
+    /// events that causes.
     async fn link_events(
         disc: &LinkdUnderlayDiscovery,
         host: HostId,
@@ -590,12 +607,10 @@ mod tests {
         )
         .await;
         let events = disc.subscribe_link_events().await.unwrap();
-        let mut events: Vec<_> = events
+        events
             .into_iter()
             .map(|event| (event.underlay_id, event.kind))
-            .collect();
-        events.sort_by(|a, b| a.0.cmp(&b.0));
-        events
+            .collect()
     }
 
     fn event(name: &str, kind: LinkEventKind) -> (String, LinkEventKind) {
@@ -619,6 +634,11 @@ mod tests {
             link_events(&disc, host, &one).await,
             [event("cable0", Down)],
             "the interface that stays has no event"
+        );
+        let other = [("cable0", true)];
+        assert_eq!(
+            link_events(&disc, host, &other).await,
+            [event("cable1", Down), event("cable0", Up)]
         );
     }
 

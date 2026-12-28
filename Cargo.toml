@@ -11,3 +11,35 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# What a release holds. `sendforth config` prints it with every default, and `sendforth check` tests it.
+[workspace.metadata.sendforth]
+groups.linkd = { mode = "fixed", members = ["*"], tag = "v{version}" }
+
+# A breaking change releases a major version from 0.x too.
+[workspace.metadata.sendforth.versioning]
+initial_development.major = "major"
+
+[workspace.metadata.sendforth.build.linkd]
+binaries = ["linkd", "linkctl"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[workspace.metadata.sendforth.release]
+checksums = "each"
+
+[workspace.metadata.sendforth.taps.formula.linkd]
+listing.description = "Configures, troubleshoots and maintains direct Thunderbolt, USB and LAN links between machines"
+service.run = ["{bin}/linkd", "{etc}/linkd/config.json"]
+service.keep_alive = true
+service.require_root = true
+service.comment = "linkd changes network configuration, so it runs as root: sudo brew services start linkd"
+test = { run = ["linkctl"], output = "usage", status = 1 }
+
+[workspace.metadata.sendforth.taps.scoop.linkd]
+listing.description = "Configures, troubleshoots and maintains direct Thunderbolt, USB and LAN links between machines"

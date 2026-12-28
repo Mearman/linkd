@@ -55,11 +55,11 @@ pub const ALLOWLIST: &[AllowRule] = &[
     },
     AllowRule {
         pattern: "Formula/*.rb",
-        reason: "Homebrew formula rendered by `xtask formula` in the release workflow",
+        reason: "Homebrew formula rendered by `sendforth tap` in the release workflow",
     },
     AllowRule {
         pattern: "bucket/*.json",
-        reason: "Scoop manifest rendered by `xtask scoop` in the release workflow",
+        reason: "Scoop manifest rendered by `sendforth tap` in the release workflow",
     },
 ];
 

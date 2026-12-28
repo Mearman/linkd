@@ -1,15 +1,13 @@
 //! Repository tooling: `cargo run -p xtask -- <command>`.
 //!
-//! `check-pure-rust` rejects every tracked file the allowlist does not admit. `next-version`,
-//! `formula` and `scoop` are what the release workflow runs.
+//! `check-pure-rust` rejects every tracked file the allowlist does not admit.
 
 mod pure_rust;
-mod release;
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: xtask <check-pure-rust|next-version [repo-dir]|formula <tag> <owner/repo> <sums-dir>|scoop <tag> <owner/repo> <sums-dir>>";
+const USAGE: &str = "usage: xtask check-pure-rust";
 
 /// Every tracked file of the repository at `root`, `/`-separated.
 fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
@@ -55,28 +53,8 @@ fn run(args: &[String]) -> Result<(), String> {
         .as_slice()
     {
         ["check-pure-rust"] => check_pure_rust(),
-        ["next-version"] => print_next_version(Path::new(".")),
-        ["next-version", repo] => print_next_version(Path::new(repo)),
-        ["formula", tag, repo, dir] => {
-            let sums = release::formula_checksums(Path::new(dir), tag)?;
-            print!("{}", release::render_formula(tag, repo, &sums)?);
-            Ok(())
-        }
-        ["scoop", tag, repo, dir] => {
-            let hash = release::scoop_checksum(Path::new(dir), tag)?;
-            print!("{}", release::render_scoop(tag, repo, &hash));
-            Ok(())
-        }
         _ => Err(USAGE.to_owned()),
     }
-}
-
-/// Prints the next release version, or nothing when no commit warrants a release.
-fn print_next_version(repo: &Path) -> Result<(), String> {
-    if let Some(version) = release::next_version(repo)? {
-        println!("{version}");
-    }
-    Ok(())
 }
 
 fn main() -> ExitCode {

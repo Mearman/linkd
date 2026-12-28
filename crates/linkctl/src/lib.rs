@@ -12,7 +12,7 @@ use link_core::system::System;
 use link_core::{Action, Inventory, plan};
 use std::fmt::Write as _;
 
-const USAGE: &str = "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert|capture <directory>|notify [install|uninstall] [status-file]|measure <serve [port]|bundle <file> <peer> <megabytes> <address>...>>";
+const USAGE: &str = "usage: linkctl <status [--json]|diagnose|nccl|configure [--apply]|revert|capture <directory>|notify [install|uninstall] [status-file]|measure <serve [port]|bundle <file> <peer> <megabytes> <address>...>|--version>";
 
 /// The links as JSON, for launchers and tools that read it instead of parsing text.
 fn status_json(inventory: &Inventory) -> String {

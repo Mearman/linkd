@@ -66,9 +66,13 @@ fn start() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let first = args
         .next()
-        .ok_or("usage: linkd <config.json> | linkd pubkey <config.json>")?;
+        .ok_or("usage: linkd <config.json> | linkd pubkey <config.json> | linkd --version")?;
     if first == "pubkey" {
         return print_public_key(&args.next().ok_or("usage: linkd pubkey <config.json>")?);
+    }
+    if first == "--version" {
+        println!("linkd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     let path = first;
     let host = Host;

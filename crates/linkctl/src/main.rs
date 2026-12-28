@@ -7,6 +7,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = Host;
 
+    if args == ["--version"] {
+        println!("linkctl {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("notify") {
         return notify(&args[1..], &mut host);
     }

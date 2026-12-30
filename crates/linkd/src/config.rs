@@ -11,6 +11,7 @@ pub enum LinkMedium {
     Thunderbolt,
     UsbNcm,
     Lan,
+    Wifi,
     DirectEthernet,
 }
 
@@ -20,6 +21,7 @@ impl From<LinkMedium> for Medium {
             LinkMedium::Thunderbolt => Medium::Thunderbolt,
             LinkMedium::UsbNcm => Medium::UsbNcm,
             LinkMedium::Lan => Medium::Lan,
+            LinkMedium::Wifi => Medium::Wifi,
             LinkMedium::DirectEthernet => Medium::DirectEthernet,
         }
     }
@@ -188,6 +190,20 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn each_medium_of_a_declared_link_stands_for_the_one_of_the_planner() {
+        for (name, medium) in [
+            ("thunderbolt", Medium::Thunderbolt),
+            ("usb_ncm", Medium::UsbNcm),
+            ("lan", Medium::Lan),
+            ("wifi", Medium::Wifi),
+            ("direct_ethernet", Medium::DirectEthernet),
+        ] {
+            let declared: LinkMedium = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(Medium::from(declared), medium, "{name}");
+        }
     }
 
     #[test]

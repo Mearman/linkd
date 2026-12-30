@@ -312,6 +312,7 @@ fn underlay_medium(medium: Medium) -> UnderlayMedium {
         Medium::UsbNcm => UnderlayMedium::UsbNcm,
         Medium::DirectEthernet => UnderlayMedium::DirectEthernet,
         Medium::Lan => UnderlayMedium::Lan,
+        Medium::Wifi => UnderlayMedium::Wifi,
     }
 }
 
@@ -319,7 +320,7 @@ fn medium_mtu(medium: Option<Medium>) -> u16 {
     match medium {
         Some(Medium::Thunderbolt | Medium::DirectEthernet) => 9000,
         Some(Medium::UsbNcm) => 4096,
-        Some(Medium::Lan) | None => 1500,
+        Some(Medium::Lan | Medium::Wifi) | None => 1500,
     }
 }
 
@@ -737,6 +738,7 @@ mod tests {
                 Some(UnderlayMedium::DirectEthernet),
             ),
             (Some(Medium::Lan), Some(UnderlayMedium::Lan)),
+            (Some(Medium::Wifi), Some(UnderlayMedium::Wifi)),
             (None, None),
         ] {
             let disc = LinkdUnderlayDiscovery::new();

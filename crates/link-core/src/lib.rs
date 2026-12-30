@@ -18,11 +18,24 @@ pub enum Medium {
     Thunderbolt,
     /// A Mac's USB-C network function (NCM) seen from the other end.
     UsbNcm,
-    /// An existing LAN or Wi-Fi segment shared with the peer. Addresses belong to the network, so
-    /// the planner never configures it; it only offers the segment as a high-cost route.
+    /// An existing LAN shared with the peer, which this host is on by a cable. Addresses belong to
+    /// the network, so the planner never configures it; it only offers it as a high-cost route.
     Lan,
+    /// An existing LAN shared with the peer, which this host is on by Wi-Fi. Treated as a [`Medium::Lan`].
+    Wifi,
     /// A cable straight between two Ethernet NICs, such as the QSFP link between two DGX Sparks.
     DirectEthernet,
+}
+
+impl Medium {
+    /// Whether the segment belongs to a network that the peer is on as well, so it is not a cable
+    /// between the two hosts.
+    pub fn is_shared(self) -> bool {
+        match self {
+            Medium::Lan | Medium::Wifi => true,
+            Medium::Thunderbolt | Medium::UsbNcm | Medium::DirectEthernet => false,
+        }
+    }
 }
 
 /// The state of one RDMA port, as the kernel reports it for an RDMA-capable NIC.
@@ -323,7 +336,7 @@ pub fn plan(inventory: &Inventory) -> Plan {
     }
     for iface in &inventory.interfaces {
         let Some(medium) = iface.medium else { continue };
-        if iface.default_route || medium == Medium::Lan {
+        if iface.default_route || medium.is_shared() {
             continue;
         }
         if iface.manager_owned {
@@ -485,9 +498,11 @@ mod tests {
 
     #[test]
     fn lan_segment_is_never_configured() {
-        let mut i = link("en0", Medium::Lan);
-        i.manager_owned = true;
-        assert_eq!(plan_one(i), Plan::default());
+        for medium in [Medium::Lan, Medium::Wifi] {
+            let mut i = link("en0", medium);
+            i.manager_owned = true;
+            assert_eq!(plan_one(i), Plan::default(), "{medium:?}");
+        }
     }
 
     #[test]

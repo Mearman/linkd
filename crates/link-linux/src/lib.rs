@@ -353,14 +353,15 @@ impl<S: System> Backend for LinuxBackend<S> {
                 // A physical wired or wireless interface with a routable address is a LAN or Wi-Fi
                 // segment, offered only as a fallback behind every cable. A bridge, a veth, a VPN
                 // or any other virtual interface carries a DEVTYPE or no device and is not one.
-                let lan = carrier
-                    && address.is_some_and(|(a, _)| !a.is_link_local())
-                    && (self.is_wired_ethernet(&entry.ifname) || self.is_wifi(&entry.ifname));
+                let on_network = carrier && address.is_some_and(|(a, _)| !a.is_link_local());
+                let lan = on_network && self.is_wired_ethernet(&entry.ifname);
+                let wifi = on_network && self.is_wifi(&entry.ifname);
                 Interface {
                     medium: self
                         .medium(&entry.ifname)
                         .or(free.then_some(Medium::DirectEthernet))
-                        .or(lan.then_some(Medium::Lan)),
+                        .or(lan.then_some(Medium::Lan))
+                        .or(wifi.then_some(Medium::Wifi)),
                     carrier,
                     address,
                     default_route,
@@ -1186,7 +1187,7 @@ mod tests {
     const LAN_LEASE: &str = r#"{"family":"inet","local":"192.0.2.5","prefixlen":24}"#;
 
     #[test]
-    fn a_physical_nic_with_a_lease_is_a_lan_and_a_wifi_one_too() {
+    fn a_physical_nic_with_a_lease_is_a_lan_and_a_wireless_one_is_wifi() {
         assert_eq!(
             medium_of(plain_nic(LAN_LEASE, "connected", "")),
             Some(Medium::Lan)
@@ -1194,7 +1195,7 @@ mod tests {
         let mut wifi = plain_nic(LAN_LEASE, "connected", "DEVTYPE=wlan\n");
         wifi.files
             .insert("/sys/class/net/enp3s0/type".into(), "1\n".into());
-        assert_eq!(medium_of(wifi), Some(Medium::Lan));
+        assert_eq!(medium_of(wifi), Some(Medium::Wifi));
     }
 
     #[test]

@@ -226,10 +226,9 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
             .interfaces
             .iter()
             .filter(|i| i.carrier)
-            .filter(|i| match i.medium {
-                Some(Medium::Lan) => self.lan_discovery,
-                Some(_) => true,
-                None => false,
+            .filter(|i| {
+                i.medium
+                    .is_some_and(|m| self.lan_discovery || !m.is_shared())
             })
             .collect();
         let gone: Vec<String> = self
@@ -245,8 +244,10 @@ impl<B: Backend, P: Prober> Daemon<B, P> {
         }
         for interface in links {
             self.node.add_interface(interface.name.clone());
-            self.node
-                .set_lan(&interface.name, interface.medium == Some(Medium::Lan));
+            self.node.set_lan(
+                &interface.name,
+                interface.medium.is_some_and(Medium::is_shared),
+            );
             match interface.address {
                 Some((address, _)) => self.node.set_address(interface.name.clone(), address.ip),
                 None => self.node.clear_address(&interface.name),
@@ -330,6 +331,7 @@ pub(crate) mod tests {
     use link_core::reconcile::{Spreading, Undo};
     use link_core::{Address, AddressSource, Interface, Inventory, Medium, RouteEntry};
     use link_proto::{Hello, Message, seal};
+    use std::collections::BTreeSet;
     use std::net::Ipv4Addr;
 
     pub(crate) fn key(seed: u8) -> SigningKey {
@@ -877,7 +879,7 @@ pub(crate) mod tests {
     fn wifi() -> Interface {
         Interface {
             name: "wlan0".into(),
-            medium: Some(Medium::Lan),
+            medium: Some(Medium::Wifi),
             carrier: true,
             address: Some((
                 Address {
@@ -923,6 +925,27 @@ pub(crate) mod tests {
             !d.status(&[]).neighbours.is_empty(),
             "the LAN neighbour is in the published status"
         );
+    }
+
+    #[test]
+    fn a_shared_segment_that_is_left_alone_keeps_its_medium_and_a_cable_does_not() {
+        let names = BTreeSet::from([wifi().name]);
+        for (medium, left) in [
+            (Medium::Lan, Some(Medium::Lan)),
+            (Medium::Wifi, Some(Medium::Wifi)),
+            (Medium::DirectEthernet, None),
+        ] {
+            let mut d = daemon(vec![]);
+            d.backend.inventory.interfaces = vec![Interface {
+                medium: Some(medium),
+                ..wifi()
+            }];
+            let mut backend = LeavingAlone {
+                backend: &mut d.backend,
+                names: &names,
+            };
+            assert_eq!(backend.inventory().unwrap().interfaces[0].medium, left);
+        }
     }
 
     fn hellos_on(sends: &[Send], interface: &str) -> usize {

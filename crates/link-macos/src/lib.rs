@@ -451,6 +451,8 @@ impl<S: System> Backend for MacBackend<S> {
                 None
             } else if address.is_none_or(|a| a.is_link_local()) {
                 (!default_route && !is_wifi_port(&port)).then_some(Medium::DirectEthernet)
+            } else if is_wifi_port(&port) {
+                Some(Medium::Wifi)
             } else {
                 Some(Medium::Lan)
             };
@@ -1249,13 +1251,13 @@ mod tests {
     }
 
     #[test]
-    fn wifi_with_a_lease_is_a_lan_and_wifi_without_one_is_nothing() {
+    fn wifi_with_a_lease_is_wifi_and_without_one_is_nothing() {
         let lease = "en0: flags=8863<UP> mtu 1500\n\tinet 192.0.2.7 netmask 0xffffff00 broadcast 192.0.2.255\n\tstatus: active\n";
         let inv = MacBackend::new(WithWifi(Fake::manual(), lease))
             .inventory()
             .unwrap();
         let wifi = inv.interfaces.iter().find(|i| i.name == "en0").unwrap();
-        assert_eq!(wifi.medium, Some(Medium::Lan));
+        assert_eq!(wifi.medium, Some(Medium::Wifi));
         let bare = "en0: flags=8863<UP> mtu 1500\n\tstatus: active\n";
         let inv = MacBackend::new(WithWifi(Fake::manual(), bare))
             .inventory()

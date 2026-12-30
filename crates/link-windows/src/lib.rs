@@ -106,7 +106,7 @@ fn medium(description: &str) -> Option<Medium> {
 /// Whether the interface is a link linkd forwards between: a cable, not a shared LAN or Wi-Fi
 /// segment, which a relay does not forward onto.
 fn is_cabled(interface: &Interface) -> bool {
-    interface.medium.is_some_and(|m| m != Medium::Lan)
+    interface.medium.is_some_and(|m| !m.is_shared())
 }
 
 /// Whether an adapter is a Wi-Fi one. HYPOTHESIS, not captured: `Native 802.11` is the
@@ -289,13 +289,14 @@ impl<S: System> Backend for WindowsBackend<S> {
                     && address.is_none_or(|(a, _)| a.is_link_local());
                 // A physical wired or wireless adapter with a routable address is a LAN or Wi-Fi
                 // segment, offered only as a fallback behind every cable.
-                let lan = carrier
-                    && address.is_some_and(|(a, _)| !a.is_link_local())
-                    && (is_wired_ethernet(a) || is_wifi(a));
+                let on_network = carrier && address.is_some_and(|(a, _)| !a.is_link_local());
+                let lan = on_network && is_wired_ethernet(a);
+                let wifi = on_network && is_wifi(a);
                 Interface {
                     medium: medium(&a.description)
                         .or(free.then_some(Medium::DirectEthernet))
-                        .or(lan.then_some(Medium::Lan)),
+                        .or(lan.then_some(Medium::Lan))
+                        .or(wifi.then_some(Medium::Wifi)),
                     carrier,
                     address,
                     default_route,
@@ -727,23 +728,28 @@ mod tests {
     }
 
     #[test]
-    fn a_wifi_adapter_with_a_real_address_is_a_lan_and_without_one_is_nothing() {
+    fn a_wifi_adapter_with_a_real_address_is_wifi_and_without_one_is_nothing() {
         let wifi = |address: &str| {
             let mut fake = with_extra_adapter("Intel Wi-Fi 6 AX201", address);
             fake.adapters_extra = fake.adapters_extra.replace("802.3", "Native 802.11");
             fake
         };
-        assert_eq!(medium_of_extra(wifi(REAL_ADDRESS)), Some(Medium::Lan));
+        assert_eq!(medium_of_extra(wifi(REAL_ADDRESS)), Some(Medium::Wifi));
         assert_eq!(medium_of_extra(wifi("")), None);
     }
 
     #[test]
     fn a_lan_adapter_does_not_count_towards_forwarding_and_needs_no_actions() {
-        let nic = "Realtek PCIe GbE Family Controller";
-        let mut fake = with_extra_adapter(nic, REAL_ADDRESS);
-        fake.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Enabled"},{"InterfaceIndex":20,"Forwarding":"Disabled"}]"#.into();
-        let inv = WindowsBackend::new(fake).inventory().unwrap();
-        assert!(inv.forwarding, "only the cabled adapters decide it");
+        for media_type in ["802.3", "Native 802.11"] {
+            let mut fake = with_extra_adapter("Example Network Adapter", REAL_ADDRESS);
+            fake.adapters_extra = fake.adapters_extra.replace("802.3", media_type);
+            fake.ipif = r#"[{"InterfaceIndex":9,"Forwarding":"Enabled"},{"InterfaceIndex":12,"Forwarding":"Enabled"},{"InterfaceIndex":20,"Forwarding":"Disabled"}]"#.into();
+            let inv = WindowsBackend::new(fake).inventory().unwrap();
+            assert!(
+                inv.forwarding,
+                "{media_type}: only the cabled adapters decide it"
+            );
+        }
     }
 
     #[test]

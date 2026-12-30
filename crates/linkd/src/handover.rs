@@ -131,7 +131,9 @@ impl<B: Backend> Backend for LeavingAlone<'_, B> {
     fn inventory(&mut self) -> Result<Inventory, BackendError> {
         let mut inventory = self.backend.inventory()?;
         for interface in &mut inventory.interfaces {
-            if self.names.contains(&interface.name) && interface.medium != Some(Medium::Lan) {
+            if self.names.contains(&interface.name)
+                && !interface.medium.is_some_and(Medium::is_shared)
+            {
                 interface.medium = None;
             }
         }
